@@ -1,123 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" width="1120" height="640" fill="none">
-  <defs>
-    <linearGradient id="canvas-bg" x1="0" y1="0" x2="1120" y2="640" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0B0E14"/>
-      <stop offset="55%" stop-color="#101521"/>
-      <stop offset="100%" stop-color="#0D111A"/>
-    </linearGradient>
-    <radialGradient id="glow-blue" cx="0.15" cy="0.12" r="0.45">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glow-indigo" cx="0.88" cy="0.82" r="0.48">
-      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="dimo-bar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#6366F1"/>
-    </linearGradient>
-    <linearGradient id="dimo-bar-green" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#34D399"/>
-      <stop offset="100%" stop-color="#10B981"/>
-    </linearGradient>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" fill="none">
+  <!-- Pure crisp editorial canvas -->
+  <rect width="960" height="440" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1"/>
 
-  <!-- Outer Terminal Card -->
-  <rect x="0" y="0" width="1120" height="640" rx="22" fill="url(#canvas-bg)" stroke="#1E293B" stroke-width="1.5"/>
-  <rect x="0" y="0" width="1120" height="640" rx="22" fill="url(#glow-blue)"/>
-  <rect x="0" y="0" width="1120" height="640" rx="22" fill="url(#glow-indigo)"/>
+  <!-- Header -->
+  <text x="40" y="46" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Inter', sans-serif" font-size="16" font-weight="600" fill="#111827">离线配对基准对比</text>
+  <text x="40" y="68" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Inter', sans-serif" font-size="12" fill="#6B7280">Aider Polyglot 20 题 (10 Python + 10 JavaScript) · 同模型与验证脚本 · 双方通过率均为 20/20</text>
 
-  <!-- Top Terminal Header -->
-  <circle cx="34" cy="34" r="5.5" fill="#334155"/>
-  <circle cx="52" cy="34" r="5.5" fill="#334155"/>
-  <circle cx="70" cy="34" r="5.5" fill="#334155"/>
-  <text x="94" y="39" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Dimo Code 离线配对基准参考</text>
-  <rect x="650" y="20" width="436" height="28" rx="14" fill="#1E293B" fill-opacity="0.85" stroke="#334155" stroke-width="1"/>
-  <text x="868" y="38" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', monospace" font-size="11.5" fill="#94A3B8">Aider Polyglot 20 题 (10 Py + 10 JS) · 同模型 / 离线防篡改 · 均 20/20 通过</text>
+  <!-- Minimal Legend (top right) -->
+  <rect x="706" y="34" width="10" height="10" rx="2" fill="#D1D5DB"/>
+  <text x="722" y="43" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#6B7280">Codex CLI 0.167.0</text>
+  <rect x="850" y="34" width="10" height="10" rx="2" fill="#111827"/>
+  <text x="866" y="43" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600" fill="#111827">Dimo Code</text>
 
-  <line x1="28" y1="62" x2="1092" y2="62" stroke="#1E293B" stroke-width="1"/>
+  <line x1="40" y1="88" x2="920" y2="88" stroke="#F3F4F6" stroke-width="1"/>
 
-  <!-- 4 Summary Metric Cards -->
-  <!-- Card 1 -->
-  <rect x="34" y="82" width="248" height="96" rx="14" fill="#131926" stroke="#1E293B" stroke-width="1"/>
-  <text x="52" y="106" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12" fill="#94A3B8">原始输入 Token</text>
-  <text x="52" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="800" fill="#38BDF8">-75.2%</text>
-  <text x="52" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">1,311,210 → 325,273</text>
+  <!-- Subtle vertical gridlines for bars (x=210 to x=690, span=480) -->
+  <line x1="210" y1="104" x2="210" y2="328" stroke="#E5E7EB" stroke-width="1"/>
+  <line x1="330" y1="104" x2="330" y2="328" stroke="#F3F4F6" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="450" y1="104" x2="450" y2="328" stroke="#F3F4F6" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="570" y1="104" x2="570" y2="328" stroke="#F3F4F6" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="690" y1="104" x2="690" y2="328" stroke="#F3F4F6" stroke-width="1" stroke-dasharray="3 3"/>
 
-  <!-- Card 2 -->
-  <rect x="302" y="82" width="248" height="96" rx="14" fill="#131926" stroke="#1E293B" stroke-width="1"/>
-  <text x="320" y="106" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12" fill="#94A3B8">未缓存输入 Token</text>
-  <text x="320" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="800" fill="#60A5FA">-57.5%</text>
-  <text x="320" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">363,321 → 154,272</text>
+  <!-- Row 1: Raw Input Tokens (480px vs 119px) -->
+  <text x="40" y="130" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="500" fill="#111827">原始输入 Token</text>
+  <text x="40" y="147" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#9CA3AF">20 题累计</text>
+  <rect x="210" y="114" width="480" height="12" rx="3" fill="#E5E7EB"/>
+  <text x="704" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#6B7280">1,311,210</text>
+  <rect x="210" y="132" width="119" height="12" rx="3" fill="#111827"/>
+  <text x="341" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#111827">325,273</text>
+  <text x="920" y="136" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600" fill="#059669">-75.2%</text>
 
-  <!-- Card 3 -->
-  <rect x="570" y="82" width="248" height="96" rx="14" fill="#131926" stroke="#1E293B" stroke-width="1"/>
-  <text x="588" y="106" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12" fill="#94A3B8">统一口径有效成本</text>
-  <text x="588" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="800" fill="#818CF8">-48.7%</text>
-  <text x="588" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">$0.7369 → $0.3778</text>
+  <!-- Row 2: Uncached Input Tokens (480px vs 204px) -->
+  <text x="40" y="186" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="500" fill="#111827">未缓存输入</text>
+  <text x="40" y="203" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#9CA3AF">实际新增前缀</text>
+  <rect x="210" y="170" width="480" height="12" rx="3" fill="#E5E7EB"/>
+  <text x="704" y="180" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#6B7280">363,321</text>
+  <rect x="210" y="188" width="204" height="12" rx="3" fill="#111827"/>
+  <text x="426" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#111827">154,272</text>
+  <text x="920" y="192" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600" fill="#059669">-57.5%</text>
 
-  <!-- Card 4 -->
-  <rect x="838" y="82" width="248" height="96" rx="14" fill="#131926" stroke="#1E293B" stroke-width="1"/>
-  <text x="856" y="106" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12" fill="#94A3B8">平均单题耗时</text>
-  <text x="856" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="800" fill="#34D399">-14.5%</text>
-  <text x="856" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">28.50s → 24.35s (中位 3 轮)</text>
+  <!-- Row 3: Effective Cost (480px vs 246px) -->
+  <text x="40" y="242" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="500" fill="#111827">统一口径成本</text>
+  <text x="40" y="259" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#9CA3AF">20 题合计 (USD)</text>
+  <rect x="210" y="226" width="480" height="12" rx="3" fill="#E5E7EB"/>
+  <text x="704" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#6B7280">$0.7369</text>
+  <rect x="210" y="244" width="246" height="12" rx="3" fill="#111827"/>
+  <text x="468" y="254" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#111827">$0.3778</text>
+  <text x="920" y="248" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600" fill="#059669">-48.7%</text>
 
-  <!-- Legend -->
-  <rect x="34" y="200" width="1052" height="296" rx="16" fill="#111622" stroke="#1E293B" stroke-width="1"/>
-  <text x="56" y="229" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13.5" font-weight="700" fill="#E2E8F0">按比例直观对比（长度越短越省）</text>
+  <!-- Row 4: Mean Latency (480px vs 410px) -->
+  <text x="40" y="298" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="500" fill="#111827">平均单题耗时</text>
+  <text x="40" y="315" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#9CA3AF">中位轮次均为 3 轮</text>
+  <rect x="210" y="282" width="480" height="12" rx="3" fill="#E5E7EB"/>
+  <text x="704" y="292" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#6B7280">28.50s</text>
+  <rect x="210" y="300" width="410" height="12" rx="3" fill="#111827"/>
+  <text x="632" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#111827">24.35s</text>
+  <text x="920" y="304" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600" fill="#059669">-14.5%</text>
 
-  <rect x="744" y="218" width="12" height="12" rx="3" fill="#475569"/>
-  <text x="762" y="228" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#94A3B8">参照组 (Codex CLI 0.167.0)</text>
-  <rect x="942" y="218" width="12" height="12" rx="3" fill="url(#dimo-bar)"/>
-  <text x="960" y="228" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">Dimo Code</text>
+  <!-- Bottom Local Benchmark Strip (Clean typographic grid) -->
+  <line x1="40" y1="350" x2="920" y2="350" stroke="#E5E7EB" stroke-width="1"/>
 
-  <!-- Chart Bars: max bar width = 620px (x from 230 to 850) -->
-  <!-- Row 1: Raw Input Tokens (100% vs 24.8%) -->
-  <text x="56" y="274" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#CBD5E1">原始输入 Token</text>
-  <rect x="230" y="254" width="620" height="14" rx="7" fill="#334155"/>
-  <text x="864" y="265" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#94A3B8">1,311,210</text>
-  <rect x="230" y="274" width="154" height="14" rx="7" fill="url(#dimo-bar)"/>
-  <text x="396" y="285" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#38BDF8">325,273  (-75.2%)</text>
+  <text x="40" y="378" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#6B7280">本地离线基线 (npm run bench · arm64)</text>
 
-  <!-- Row 2: Uncached Input Tokens (100% vs 42.5%) -->
-  <text x="56" y="332" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#CBD5E1">未缓存输入 Token</text>
-  <rect x="230" y="312" width="620" height="14" rx="7" fill="#334155"/>
-  <text x="864" y="323" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#94A3B8">363,321</text>
-  <rect x="230" y="332" width="263" height="14" rx="7" fill="url(#dimo-bar)"/>
-  <text x="505" y="343" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#60A5FA">154,272  (-57.5%)</text>
+  <text x="340" y="376" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#6B7280">冷启动 P50</text>
+  <text x="340" y="398" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600" fill="#111827">48.5 ms</text>
 
-  <!-- Row 3: Effective Cost (100% vs 51.3%) -->
-  <text x="56" y="390" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#CBD5E1">统一口径有效成本</text>
-  <rect x="230" y="370" width="620" height="14" rx="7" fill="#334155"/>
-  <text x="864" y="381" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#94A3B8">$0.7369</text>
-  <rect x="230" y="390" width="318" height="14" rx="7" fill="url(#dimo-bar)"/>
-  <text x="560" y="401" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#818CF8">$0.3778  (-48.7%)</text>
+  <line x1="480" y1="364" x2="480" y2="404" stroke="#F3F4F6" stroke-width="1"/>
 
-  <!-- Row 4: Mean Wall Time (100% vs 85.4%) -->
-  <text x="56" y="448" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" font-weight="600" fill="#CBD5E1">平均单题耗时</text>
-  <rect x="230" y="428" width="620" height="14" rx="7" fill="#334155"/>
-  <text x="864" y="439" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#94A3B8">28.50s</text>
-  <rect x="230" y="448" width="530" height="14" rx="7" fill="url(#dimo-bar-green)"/>
-  <text x="772" y="459" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#34D399">24.35s  (-14.5%)</text>
+  <text x="510" y="376" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#6B7280">1,000 条历史布局 P50</text>
+  <text x="510" y="398" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600" fill="#111827">3.05 ms</text>
 
-  <!-- Bottom Local Offline Benchmark Strip -->
-  <rect x="34" y="516" width="1052" height="72" rx="14" fill="#131926" stroke="#1E293B" stroke-width="1"/>
-  <text x="56" y="546" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#E2E8F0">本地轻量基准</text>
-  <text x="56" y="566" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#64748B">npm run bench (arm64)</text>
+  <line x1="690" y1="364" x2="690" y2="404" stroke="#F3F4F6" stroke-width="1"/>
 
-  <rect x="230" y="530" width="256" height="44" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-  <text x="248" y="549" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#94A3B8">CLI 冷启动 (--version P50)</text>
-  <text x="248" y="566" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#38BDF8">48.5 ms</text>
+  <text x="720" y="376" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#6B7280">100 次单行增量刷新</text>
+  <text x="720" y="398" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600" fill="#111827">5.49 KB</text>
 
-  <rect x="506" y="530" width="268" height="44" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-  <text x="524" y="549" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#94A3B8">1,000 条历史 + 流式布局 (P50)</text>
-  <text x="524" y="566" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#818CF8">3.05 ms</text>
-
-  <rect x="794" y="530" width="272" height="44" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-  <text x="812" y="549" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#94A3B8">100 次单行增量刷新输出</text>
-  <text x="812" y="566" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#34D399">5.49 KB</text>
-
-  <!-- Footnote -->
-  <text x="560" y="616" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#64748B">注：以上为 20 题离线样本在统一标价口径下的参考数据，实际表现随项目规模、模型与网络环境而变化。</text>
+  <text x="40" y="424" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5" fill="#9CA3AF">口径：未缓存输入 $1.25/M、缓存命中 $0.125/M、输出 $10.00/M；仅作该组离线样本参考。</text>
 </svg>
