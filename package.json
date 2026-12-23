@@ -1,0 +1,47 @@
+{
+  "name": "dimo-code",
+  "version": "1.2.0",
+  "description": "Dimo Code — multi-provider BYOK coding agent CLI with Hashline edits, OS kernel sandbox, offline codebase index, MCP, Rules/Skills, rich TUI, RPC & ACP.",
+  "author": "DorJay007 <https://github.com/DorJay007>",
+  "homepage": "https://github.com/DorJay007",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "dimo-code": "./bin/dimo-code.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "npm run build",
+    "pretest": "npm run build",
+    "ink": "npm run build && node ./bin/dimo-code.js --tui ink",
+    "start": "node ./bin/dimo-code.js",
+    "test": "node --test test/*.test.js",
+    "bench": "node bench/cli.mjs",
+    "doctor": "node ./bin/dimo-code.js doctor"
+  },
+  "files": ["bin", "src", "dist", "tsconfig.json", "bench"],
+  "keywords": [
+    "ai",
+    "cli",
+    "coding-agent",
+    "byok",
+    "dimo-code",
+    "mcp",
+    "acp",
+    "hashline",
+    "sandbox"
+  ],
+  "dependencies": {
+    "ink": "6.6.0",
+    "react": "19.2.4"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "@types/react": "19.3.4",
+    "typescript": "5.9.3"
+  }
+}

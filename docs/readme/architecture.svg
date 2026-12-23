@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 760" width="1120" height="760" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1120" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="bus-grad" x1="60" y1="184" x2="1060" y2="184" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="card-blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="card-purple" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F3FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="card-green" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ECFDF5"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <filter id="soft-shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="4" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1120" height="760" rx="24" fill="url(#bg-grad)" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="560" y="48" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" font-size="24" font-weight="800" fill="#0F172A">Dimo Code 终端 Coding Agent 架构全景</text>
+  <text x="560" y="74" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="500" fill="#64748B">四协议 BYOK · Hashline 行哈希精准编辑 · OS 内核级沙箱 · 离线代码索引 · 双 TUI &amp; ACP/RPC</text>
+
+  <!-- Layer 1: Four-Protocol BYOK Providers -->
+  <g filter="url(#soft-shadow)">
+    <rect x="64" y="100" width="228" height="52" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="90" cy="126" r="7" fill="#2563EB"/>
+    <text x="108" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">OpenAI Responses</text>
+    <text x="108" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#64748B">prompt_cache_key · reasoning</text>
+
+    <rect x="312" y="100" width="228" height="52" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="338" cy="126" r="7" fill="#0EA5E9"/>
+    <text x="356" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">OpenAI Compatible</text>
+    <text x="356" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#64748B">DeepSeek · Local · Third-Party</text>
+
+    <rect x="560" y="100" width="228" height="52" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="586" cy="126" r="7" fill="#D97706"/>
+    <text x="604" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">Anthropic Claude</text>
+    <text x="604" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#64748B">cache_control · Extended Thinking</text>
+
+    <rect x="808" y="100" width="248" height="52" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <circle cx="834" cy="126" r="7" fill="#7C3AED"/>
+    <text x="852" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">Gemini AI Studio</text>
+    <text x="852" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#64748B">Native Stream · Multi-Tool</text>
+  </g>
+
+  <!-- Vertical Connectors -->
+  <line x1="178" y1="152" x2="178" y2="176" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <line x1="426" y1="152" x2="426" y2="176" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <line x1="674" y1="152" x2="674" y2="176" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <line x1="932" y1="152" x2="932" y2="176" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 3"/>
+
+  <!-- Layer 2: Core Dispatch Bus -->
+  <rect x="64" y="176" width="992" height="62" rx="16" fill="url(#bus-grad)" filter="url(#soft-shadow)"/>
+  <circle cx="98" cy="207" r="14" fill="#4F46E5"/>
+  <text x="98" y="212" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="15" font-weight="700" fill="#FFFFFF">⚡</text>
+  <text x="124" y="202" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="15" font-weight="700" fill="#FFFFFF">Agent Loop 统一调度与上下文引擎</text>
+  <text x="124" y="222" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#CBD5E1">自动滚动压缩 (/compact) · 提示词增强 (/enhance) · 并行只读 / 串行写入屏障 · JSONL 会话与分支</text>
+
+  <rect x="748" y="191" width="92" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.12"/>
+  <text x="794" y="211" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">零登录 BYOK</text>
+  <rect x="848" y="191" width="96" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.12"/>
+  <text x="896" y="211" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">并发读 1–32</text>
+  <rect x="952" y="191" width="88" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.12"/>
+  <text x="996" y="211" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">用量共享</text>
+
+  <!-- Layer 3: Main Platform Core Card -->
+  <rect x="64" y="258" width="992" height="332" rx="20" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" filter="url(#soft-shadow)"/>
+  <!-- Window Dots & Title -->
+  <circle cx="88" cy="282" r="5" fill="#3B82F6"/>
+  <circle cx="104" cy="282" r="5" fill="#8B5CF6"/>
+  <circle cx="120" cy="282" r="5" fill="#10B981"/>
+  <text x="138" y="287" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#0F172A">Dimo Code 本地优先内核（工具链 · 内核沙箱 · 开放协议）</text>
+  <rect x="836" y="269" width="200" height="26" rx="13" fill="#0F172A"/>
+  <text x="936" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" font-weight="600" fill="#F8FAFC">代码与数据完全本地可控</text>
+
+  <!-- Column 01 -->
+  <rect x="86" y="308" width="304" height="218" rx="14" fill="url(#card-blue)" stroke="#BFDBFE" stroke-width="1"/>
+  <rect x="102" y="324" width="28" height="20" rx="6" fill="#2563EB"/>
+  <text x="116" y="338" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#FFFFFF">01</text>
+  <text x="138" y="339" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#1E3A8A">精准编辑与离线代码索引</text>
+
+  <text x="102" y="370" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Hashline 行哈希锚点编辑</text>
+  <text x="102" y="388" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">read 返回 line#hash，告别缩进与模糊匹配错改</text>
+
+  <text x="102" y="418" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">本地离线 BM25 代码搜索</text>
+  <text x="102" y="436" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">camelCase/snake_case 分词与符号抽取增量缓存</text>
+
+  <text x="102" y="466" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">文件快照与时间回溯</text>
+  <text x="102" y="484" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">支持 /checkpoints · /undo · /redo · /rewind</text>
+
+  <!-- Column 02 -->
+  <rect x="408" y="308" width="304" height="218" rx="14" fill="url(#card-purple)" stroke="#DDD6FE" stroke-width="1"/>
+  <rect x="424" y="324" width="28" height="20" rx="6" fill="#7C3AED"/>
+  <text x="438" y="338" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#FFFFFF">02</text>
+  <text x="460" y="339" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#4C1D95">OS 内核级沙箱与安全审批</text>
+
+  <text x="424" y="370" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">内核层越界隔离（默认开启）</text>
+  <text x="424" y="388" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">macOS Seatbelt / Linux bwrap 阻断越界写与外网</text>
+
+  <text x="424" y="418" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">三级沙箱策略与热切换</text>
+  <text x="424" y="436" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">workspace-write · read-only · danger-full-access</text>
+
+  <text x="424" y="466" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">交互式审批门禁 &amp; 模式白名单</text>
+  <text x="424" y="484" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">/ask · /plan 只读探索，/agent 审批实施，Ctrl+G 看 Diff</text>
+
+  <!-- Column 03 -->
+  <rect x="730" y="308" width="304" height="218" rx="14" fill="url(#card-green)" stroke="#A7F3D0" stroke-width="1"/>
+  <rect x="746" y="324" width="28" height="20" rx="6" fill="#059669"/>
+  <text x="760" y="338" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#FFFFFF">03</text>
+  <text x="782" y="339" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#064E3B">开放扩展与全生态协议</text>
+
+  <text x="746" y="370" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">MCP 后台发现与工具扩展</text>
+  <text x="746" y="388" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">自动加载 .mcp.json，支持 stdio &amp; HTTP/SSE</text>
+
+  <text x="746" y="418" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Rules / Skills / Memory</text>
+  <text x="746" y="436" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">自动注入 AGENTS.md · CLAUDE.md · SKILL.md</text>
+
+  <text x="746" y="466" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">完整内置工程工具链</text>
+  <text x="746" y="484" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#475569">grep(rg) · find · bash 后台进程 · web_fetch · tasklist</text>
+
+  <!-- Inner Bottom Bar -->
+  <rect x="86" y="542" width="948" height="32" rx="10" fill="#0F172A"/>
+  <text x="560" y="562" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12" font-weight="600" fill="#F8FAFC">统一事件流驱动多端界面与外部 IDE 集成 · 共享 ~/.dimo-code/usage.jsonl 用量统计</text>
+
+  <!-- Layer 4: Delivery Surfaces -->
+  <g filter="url(#soft-shadow)">
+    <rect x="64" y="616" width="234" height="104" rx="14" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <text x="84" y="646" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#0F172A">原生全屏 TUI（默认）</text>
+    <text x="84" y="668" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">零依赖 · 中文双宽光标</text>
+    <text x="84" y="688" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">斜杠补全 · 鼠标与交互菜单</text>
+
+    <rect x="316" y="616" width="234" height="104" rx="14" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.2"/>
+    <text x="336" y="646" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#0F172A">React + Ink 终端界面</text>
+    <text x="336" y="668" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">--tui ink · 原生滚动历史</text>
+    <text x="336" y="688" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">Markdown 排版 · Ctrl+G/O 检视</text>
+
+    <rect x="568" y="616" width="234" height="104" rx="14" fill="#FFFFFF" stroke="#FBCFE8" stroke-width="1.2"/>
+    <text x="588" y="646" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#0F172A">无头 / JSON / RPC / ACP</text>
+    <text x="588" y="668" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">-p 自动化脚本 · NDJSON 流</text>
+    <text x="588" y="688" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">标准 ACP 服务端对接 IDE</text>
+
+    <rect x="820" y="616" width="236" height="104" rx="14" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <text x="840" y="646" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#0F172A">Rust 原生引擎（Preview）</text>
+    <text x="840" y="668" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">crates/dimo-core + dimo-cli</text>
+    <text x="840" y="688" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">复用 JSONL 日志 · 渐进迁移</text>
+  </g>
+</svg>

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <clipPath id="g-frame-clip">
+      <path d="M164 73H316A39 39 0 0 1 355 112A39 39 0 0 1 316 151H171A36 36 0 0 0 135 187V325A36 36 0 0 0 171 361H268A101 101 0 0 0 369 260C369 242 365 227 359 213A38.5 38.5 0 0 1 430 183C441 207 447 233 447 260A179 179 0 0 1 268 439H164A102 102 0 0 1 62 337V175A102 102 0 0 1 164 73Z"/>
+    </clipPath>
+    <filter id="prism-mesh-blur" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="36"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#g-frame-clip)">
+    <rect x="40" y="50" width="430" height="410" fill="#000000"/>
+    <g filter="url(#prism-mesh-blur)">
+      <ellipse cx="286" cy="96" rx="88" ry="76" fill="#7AB3EF"/>
+      <ellipse cx="378" cy="112" rx="96" ry="84" fill="#8E84E6"/>
+      <ellipse cx="420" cy="196" rx="92" ry="82" fill="#A586DF"/>
+      <ellipse cx="438" cy="288" rx="98" ry="92" fill="#74CFA2"/>
+      <ellipse cx="396" cy="368" rx="92" ry="82" fill="#CED082"/>
+      <ellipse cx="318" cy="418" rx="98" ry="78" fill="#EB9486"/>
+      <ellipse cx="258" cy="418" rx="72" ry="64" fill="#E09AA8"/>
+      <rect x="40" y="50" width="182" height="410" fill="#000000"/>
+    </g>
+  </g>
+  <path d="M181 220.5L223 246.2Q230.5 250.8 230.5 255Q230.5 259.2 223 263.8L181 289.5Q173.5 294 171.2 290.2Q169 286.5 174.5 280.8L196.2 259.5Q200.5 255 196.2 250.5L174.5 229.2Q169 223.5 171.2 219.8Q173.5 216 181 220.5Z" fill="#000000"/>
+  <circle cx="301" cy="253" r="35.5" fill="#000000"/>
+</svg>
