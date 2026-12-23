@@ -44,6 +44,10 @@
 
 为了验证「轻量与省 Token」的设计是否真实有效，我们在严格同模型、同中转、同验证脚本的离线环境下进行了配对对比测试（采用官方 Aider Polyglot 多语言题库，分层随机抽样 10 Python + 10 JavaScript 共 20 题，判分前校验测试文件防篡改）。
 
+<p align="center">
+  <img src="./docs/readme/benchmark-comparison.svg" alt="Dimo Code 离线配对基准实测概览" width="100%" />
+</p>
+
 ### 1. 20 题配对基准参考（对比 Codex CLI `0.167.0`）
 
 | 观察指标（20 题汇总 / 均值） | 参照组（Codex CLI `0.167.0`） | **Dimo Code** | 变化参考 |
