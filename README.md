@@ -7,10 +7,10 @@
     <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
   </p>
 
-  <p><strong>Local-First, Zero-Login Terminal Coding Agent CLI</strong></p>
+  <p><strong>A Lightweight, Token-Conscious, Local-First Terminal Coding Agent CLI</strong></p>
   <p>
-    Four-protocol BYOK engine, Hashline exact-anchor editing, OS kernel-level sandbox, offline BM25 codebase search,<br/>
-    dual TUI (zero-dependency Native &amp; React + Ink), file checkpoints &amp; rewind, MCP, Rules/Skills, RPC &amp; ACP.
+    Designed for Bring-Your-Own-Key (BYOK) workflows — aiming to keep context lean, reduce unnecessary token overhead,<br/>
+    and offer a clean, predictable coding experience across multiple model protocols.
   </p>
 
   <p>
@@ -24,39 +24,50 @@
 
 ---
 
-## Why Dimo Code?
+## Motivation & Design Trade-offs
 
-Terminal coding agents are often locked behind proprietary logins, prone to fuzzy-patch edit errors, or run shell commands without kernel isolation.
+Many existing terminal coding agents are feature-rich and well-engineered. In day-to-day BYOK usage, however, developers occasionally run into practical friction:
 
-**Dimo Code (`dimo-code`)** brings engineering discipline to local terminal coding:
+- **Heavy per-turn prefixes**: Large static system prompts, verbose tool schemas, or unrelated global skills can steadily inflate token usage over multi-turn tasks.
+- **Redundant round-trips & diff echoes**: Small read windows or echoing large diffs back into model context can cause the model to pay input tokens re-reading code it just wrote.
+- **Protocol fragmentation**: Switching between model providers often means switching between separate CLI tools.
 
-- **Zero-Login Four-Protocol BYOK**: Connect directly to `openai_responses` (with `prompt_cache_key` & `reasoning.effort`), `openai_compatible`, `anthropic` (multi-breakpoint `cache_control` & Extended Thinking), and `gemini_ai_studio`.
-- **Precision & Reversibility**: `Hashline` anchor edits (`<line>#<hash>|`) eliminate indentation drift, backed by `/checkpoints`, `/undo`, `/redo`, and full-turn `/rewind`.
-- **Kernel-Enforced Safety**: Runs inside native macOS `sandbox-exec` (Seatbelt) or Linux `bwrap` by default (`workspace-write`), paired with interactive approval prompts and read-only `/ask` & `/plan` modes.
+**Dimo Code (`dimo-code`)** is a pragmatic open-source effort focused on **staying lean, reducing avoidable token spend, and keeping execution predictable**:
+
+- **Lean context & on-demand skills**: Compact base system prompt (~`1.8k` tokens); only project-local rules are auto-injected while other skills load on demand via `/skill <name>`.
+- **Lower token waste & fewer round-trips**: Full colored diffs remain visible in your terminal while large diffs (`> 28` lines) return compact line-count summaries to the model; read-only tools execute concurrently while write operations stay serialized with fail-fast guards.
+- **Four-protocol BYOK & kernel isolation**: Works without proprietary account login across four native provider protocols, protected by OS kernel sandboxing and interactive approval by default.
 
 ---
 
-## Core Capabilities
+## Benchmark Reference
 
-### 1. Four-Protocol BYOK Model Engine
-Native adapters for **OpenAI Responses**, **OpenAI Compatible** (DeepSeek, local & third-party endpoints), **Anthropic Claude**, and **Gemini AI Studio**. Supports prompt caching, reasoning effort controls, streaming tool calls, and shared usage logging to `~/.dimo-code/usage.jsonl` (visible in the VS Code Dimo Code dashboard).
+To check whether these token-efficiency choices help in practice, we ran a paired offline benchmark using the official Aider Polyglot suite (20 stratified tasks: 10 Python + 10 JavaScript) under identical model, gateway, prompt, and tamper-checked offline `pytest`/`jest` verification.
 
-### 2. Hashline Exact Editing & Offline Codebase Index
-- **Hashline Edits**: `read` annotates lines with `<line>#<hash>| <content>`; `edit` applies `replace`, `insert_after`, `insert_before`, or `delete` against exact anchors while remaining compatible with `old_str`/`new_str`.
-- **Offline `codebase_search`**: Local BM25 ranking with `camelCase`/`snake_case` tokenization and symbol extraction, incrementally cached in `~/.dimo-code/indexes/`.
+### 1. Paired 20-Task Reference (vs. Codex CLI `0.167.0`)
 
-### 3. OS Kernel Sandbox & Interactive Approval Gate
-- Default `workspace-write` kernel sandbox blocks out-of-workspace writes and external network access (`--sandbox workspace-write | read-only | danger-full-access`, `--add-dir`, `--sandbox-network`, live `/sandbox` switch).
-- Interactive confirmation before file writes or shell commands (Allow once / Allow tool for session / Auto / Deny), plus `-y` / `--auto` and `/confirm`.
+| Metric (20-Task Total / Mean) | Reference (Codex CLI `0.167.0`) | **Dimo Code** | Observed Delta |
+| :--- | ---: | ---: | :--- |
+| **Pass Rate (Tamper-Checked)** | `20 / 20` (100%) | **`20 / 20` (100%)** | Parity (0 tampering, 0 tool errors) |
+| **Raw Input Tokens** | `1,311,210` | **`325,273`** | **-75.2%** (lower on 20/20 tasks) |
+| **Uncached Input Tokens** | `363,321` | **`154,272`** | **-57.5%** (lower on 20/20 tasks) |
+| **Effective Cost (Normalized USD)** | `$0.7369` | **`$0.3778`** | **-48.7%** (lower on 20/20 tasks, `p = 9.57e-5`) |
+| **Output Tokens** | `16,426` | **`16,362`** | Comparable (`-0.39%`) |
+| **Mean Wall Time / Task** | `28.50s` | **`24.35s`** | **-14.5%** faster (17/20 faster, median 3 turns) |
 
-### 4. Dual TUI, Checkpoints & Mode Controls
-- **Native Full-Screen TUI (`--tui native`, default)**: Zero-dependency renderer with accurate CJK double-width cursor handling, multiline paste guard, slash completion, and mouse support.
-- **React + Ink TUI (`--tui ink`)**: Native terminal scrollback, Markdown formatting, `/ask` & `/plan` read-only whitelist modes, and `Ctrl+G` / `Ctrl+O` diff & tool inspection.
-- **File Snapshots**: `/checkpoints`, `/undo`, `/redo`, and `/rewind yes` for built-in `write`/`edit`/`delete_file` operations (optional cross-restart persistence via `DIMO_CODE_CHECKPOINTS=1`).
+> **Notes on Fairness**:
+> - These figures reflect one 20-task offline sample priced uniformly (`$1.25/M` uncached input, `$0.125/M` cached input, `$10.00/M` output); real-world results vary by repository size, model, and network latency.
+> - Established CLI agents have mature strengths in deep vendor integration and large-scale workflows; Dimo Code simply optimizes specifically for lean context and lower BYOK token overhead.
 
-### 5. MCP, Rules / Skills & Multi-Protocol Integration
-- Auto-discovers `.mcp.json` / `.dimo-code/mcp.json` (stdio & Streamable HTTP/SSE) in the background, plus `AGENTS.md`, `CLAUDE.md`, `.dimo-code/rules/*.md`, and `SKILL.md`.
-- Supports interactive TUI, `-p` headless mode, `--mode json` NDJSON stream, `--mode rpc` bidirectional control, and `--mode acp` (Agent Client Protocol).
+### 2. Local Overhead & Rendering (`npm run bench`)
+
+Measured offline on Apple Silicon (`darwin/arm64`, Node.js `v24`, 1 warmup + 20 samples):
+
+| Benchmark | Median (P50) | P95 / Total | Notes |
+| :--- | ---: | ---: | :--- |
+| **CLI Startup (`--version`)** | **`48.5 ms`** | `82.7 ms` | Lightweight startup with minimal runtime deps |
+| **1,000-Message History Layout** | **`3.05 ms`** | `4.08 ms` | Repeated layout with 1,000 history items + streaming turn |
+| **100 Single-Line Incremental Updates** | — | **`5.49 KB`** | Total terminal bytes emitted across 100 updates in a 30-row viewport |
 
 ---
 
@@ -66,76 +77,88 @@ Native adapters for **OpenAI Responses**, **OpenAI Compatible** (DeepSeek, local
   <img src="./docs/readme/architecture.svg" alt="Dimo Code Architecture Overview" width="100%" />
 </p>
 
-| Dimension | Generic CLI Agents | Vendor-Locked Coding CLIs | **Dimo Code (`dimo-code`)** |
-| :--- | :--- | :--- | :--- |
-| **Model Access** | Single protocol / wrapper | Fixed vendor login | **4 native BYOK protocols, zero account lock-in** |
-| **File Editing** | Fuzzy search/replace | Whole-file rewrite risk | **Hashline `<line>#<hash>` exact anchors + `/undo` & `/rewind`** |
-| **Execution Safety** | Unsandboxed shell | Prompt-only guardrails | **OS kernel sandbox (Seatbelt / bwrap) + approval gate** |
-| **Code Search** | Grep-only or cloud index | Cloud-dependent index | **Local offline BM25 index + `rg`/Node streaming fallback** |
-| **Extensibility** | Custom scripts | Closed toolset | **MCP (stdio/HTTP) + Rules/Skills + JSON / RPC / ACP** |
+---
+
+## Key Capabilities
+
+### 1. Token-Conscious Editing & Context Engineering
+- **Hashline Exact-Anchor Edits**: `read` annotates lines as `<line>#<hash>| <content>` (600-line default window to avoid pagination round-trips); `edit` applies exact line-anchor edits while staying compatible with `old_str`/`new_str`.
+- **Separated Terminal vs. Model Diffs**: Rich colored diffs render in the terminal while oversized diffs return concise summaries to the model.
+- **Compaction & Session Branching**: Rolling context compaction (`/compact`), prompt enhancement (`/enhance`), and JSONL session persistence (`--continue`, `--resume`, `--fork`).
+
+### 2. Four-Protocol BYOK & Shared Usage Telemetry
+- Native support for `openai_responses` (`prompt_cache_key`, `reasoning.effort`), `openai_compatible`, `anthropic` (multi-breakpoint `cache_control`, Extended Thinking), and `gemini_ai_studio`.
+- Writes usage telemetry to `~/.dimo-code/usage.jsonl`, shared with the VS Code Dimo Code dashboard.
+
+### 3. Offline Codebase Index & Parallel Read Scheduling
+- **Local `codebase_search`**: `camelCase`/`snake_case` tokenization, symbol extraction, and BM25 ranking cached incrementally in `~/.dimo-code/indexes/`.
+- **Safe Concurrency**: Consecutive read-only tool calls run in parallel (`maxParallelReads`, default `4`, range `1–32`); mutating tools run serially with fail-fast gating.
+
+### 4. OS Kernel Sandbox & Approval Gate
+- Default `workspace-write` kernel isolation via native macOS `sandbox-exec` (Seatbelt) or Linux `bwrap`, configurable with `--sandbox read-only | workspace-write | danger-full-access`, `--add-dir`, `--sandbox-network`, and live `/sandbox`.
+- Interactive confirmation before file edits and shell execution, with `-y` / `--auto` and `/confirm` toggles.
+
+### 5. Dual TUI, File Checkpoints & Open Protocols
+- **Dual TUI**: Zero-dependency `--tui native` (default, accurate CJK double-width cursor, mouse & slash completion) and experimental `--tui ink` (React + Ink, terminal scrollback, `/ask` & `/plan` read-only modes, `Ctrl+G`/`Ctrl+O` diff & tool viewers).
+- **Checkpoints & Rewind**: `/checkpoints`, `/undo`, `/redo`, and `/rewind yes` for built-in `write`/`edit`/`delete_file` operations (optional cross-restart persistence via `DIMO_CODE_CHECKPOINTS=1`).
+- **Open Ecosystem**: Background `.mcp.json` discovery (stdio & Streamable HTTP/SSE), `AGENTS.md` / `CLAUDE.md` / `SKILL.md` loading, plus `-p`, `--mode json`, `--mode rpc`, and `--mode acp`.
 
 ---
 
 ## Quick Start
 
-### 1. Install & Link (Node.js >= 20)
-
 ```bash
+# Install & link (Node.js >= 20)
 npm ci
 npm run build
 npm link
 dimo-code doctor
 ```
 
-### 2. Configure Provider (Choose One)
+Configure a provider (choose one):
 
 ```bash
-# 1) Interactive setup wizard
-dimo-code config init
-
-# 2) Import exported VS Code Dimo Code JSON
-dimo-code config import dimo-code-config.json
-
-# 3) Environment variables
+dimo-code config init                             # Interactive wizard
+dimo-code config import dimo-code-config.json     # Import VS Code Dimo Code JSON
 DIMO_CODE_API_KEY=... DIMO_CODE_BASE_URL=... DIMO_CODE_MODEL=... dimo-code
 ```
 
-### 3. Common Commands
+Common usage:
 
 ```bash
-# Interactive mode (default workspace-write kernel sandbox + approval)
-dimo-code
-
-# Try the React + Ink terminal UI
-dimo-code --tui ink
-
-# Kernel-enforced read-only code review
-dimo-code --sandbox read-only
-
-# Headless autonomous run (still protected by workspace-write sandbox)
-dimo-code -y -p "Run tests and fix failing cases"
-
-# NDJSON event stream / ACP server for IDE integration
-dimo-code -y --mode json "Analyze project architecture"
-dimo-code --mode acp
-
-# Resume / fork sessions & offline codebase search
-dimo-code --continue
-dimo-code --fork <session-id>
+dimo-code                                         # Interactive TUI (default workspace-write sandbox)
+dimo-code --tui ink                               # Try React + Ink terminal UI
+dimo-code --sandbox read-only                     # Kernel-enforced read-only code review
+dimo-code -y -p "Run tests and fix failing cases" # Headless task inside workspace sandbox
+dimo-code --mode acp                              # Start ACP server for IDE integration
+dimo-code --continue                              # Resume latest session
 dimo-code index rebuild && dimo-code index search "PermissionGate"
 ```
 
 ---
 
-## Development, Benchmarks & Docs
+## Current Scope & Limitations
+
+- File checkpoints cover built-in `write`, `edit`, and `delete_file` operations on regular files (up to 8 MiB per file) and do not roll back side effects from shell commands or external MCP servers.
+- The Rust workspace (`crates/dimo-core`, `crates/dimo-cli`) is an incremental preview; full daily functionality currently lives in the Node.js `v1.2.0` implementation (see [`docs/FEATURE_PARITY.md`](./docs/FEATURE_PARITY.md)).
+
+---
+
+## Development & Documentation
 
 ```bash
 npm run typecheck   # TypeScript typecheck
 npm test            # Build and run regression test suite
-npm run bench       # Local offline CLI startup, layout & incremental render benchmarks
+npm run bench       # Local offline startup, layout & incremental render benchmark
 npm run ink         # Build and launch React + Ink TUI
 ```
 
-- Architecture Overview: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
+- Architecture: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
 - Rust Migration & Feature Parity: [`docs/RUST_MIGRATION.md`](./docs/RUST_MIGRATION.md) · [`docs/FEATURE_PARITY.md`](./docs/FEATURE_PARITY.md)
 - Repo Docs & PR Standards: [`docs/REPO_DOCS_STANDARD.md`](./docs/REPO_DOCS_STANDARD.md) · [`docs/PR_AND_COMMIT_STANDARD.md`](./docs/PR_AND_COMMIT_STANDARD.md)
+
+---
+
+<div align="center">
+  <p>Maintained by <a href="https://github.com/DorJay007"><strong>DorJay007</strong></a> · Issues, feedback, and PRs are always welcome</p>
+</div>
