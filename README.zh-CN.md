@@ -60,7 +60,7 @@ dimo-code index rebuild && dimo-code index search "PermissionGate"
 
 我们在同模型、同中转、同验证脚本的离线环境下进行了配对对比测试（采用官方 Aider Polyglot 多语言题库，分层随机抽样 10 Python + 10 JavaScript 共 20 题，判分前校验测试文件防篡改）。
 
-![Dimo Code vs Codex CLI](./docs/readme/usage.svg)
+![Dimo Code vs Codex CLI](./docs/readme/benchmark-minimal.svg)
 
 <details>
 <summary>原始数据与计费方式</summary>
@@ -94,7 +94,7 @@ dimo-code index rebuild && dimo-code index search "PermissionGate"
 ## 架构全景
 
 <p align="center">
-  <img src="./docs/readme/agent-loop.svg" alt="Dimo Code 架构全景" width="100%" />
+  <img src="./docs/readme/architecture-minimal.svg" alt="Dimo Code 架构全景" width="100%" />
 </p>
 
 ---
