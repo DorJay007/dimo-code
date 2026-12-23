@@ -45,7 +45,7 @@ Many existing terminal coding agents are feature-rich and well-engineered. In da
 To check whether these token-efficiency choices help in practice, we ran a paired offline benchmark using the official Aider Polyglot suite (20 stratified tasks: 10 Python + 10 JavaScript) under identical model, gateway, prompt, and tamper-checked offline `pytest`/`jest` verification.
 
 <p align="center">
-  <img src="./docs/readme/benchmark-comparison.svg" alt="Dimo Code Benchmark Comparison" width="100%" />
+  <img src="./docs/readme/benchmark-minimal.svg" alt="Dimo Code Benchmark Comparison" width="100%" />
 </p>
 
 ### 1. Paired 20-Task Reference (vs. Codex CLI `0.167.0`)
@@ -78,7 +78,7 @@ Measured offline on Apple Silicon (`darwin/arm64`, Node.js `v24`, 1 warmup + 20 
 ## Architecture Overview
 
 <p align="center">
-  <img src="./docs/readme/architecture.svg" alt="Dimo Code Architecture Overview" width="100%" />
+  <img src="./docs/readme/architecture-minimal.svg" alt="Dimo Code Architecture Overview" width="100%" />
 </p>
 
 ---
