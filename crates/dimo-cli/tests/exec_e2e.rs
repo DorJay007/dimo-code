@@ -470,3 +470,243 @@ fn exec_emits_budget_exceeded_role_usage_and_persists_workflow_checkpoint() {
     // Session (with workflow checkpoint) must have been persisted under home/sessions!
     assert!(home.path().join("sessions").exists());
 }
+
+#[test]
+fn exec_image_attachment_e2e_and_fail_closed_validation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R',
+    ];
+    let img = workspace.path().join("shot.png");
+    std::fs::write(&img, png_bytes).unwrap();
+    let bad_img = workspace.path().join("corrupt.png");
+    std::fs::write(&bad_img, b"not-a-valid-png").unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "hello\n").unwrap();
+
+    // 1. Corrupt image fails closed before hitting the model!
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("NO_PROXY", "*")
+        .args(["exec", "--json", "--ephemeral", "--image", "corrupt.png", "describe"])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bad_stdout = String::from_utf8(bad_out.stdout).unwrap();
+    assert!(bad_stdout.contains("不支持的图片格式"), "unexpected output: {bad_stdout}");
+
+    // 2. Valid image flows through multi-turn exec with byte-exact append-only prefix!
+    let (url, server) = spawn_mock_responses(vec![
+        sse_tool_call("r1", "read", json!({"path": "note.txt"}), 1500, 0, 20),
+        sse_done("Saw PNG and note.txt.", 1700, 1496, 15),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args([
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--no-index",
+            "--no-mcp",
+            "--allow-read",
+            "note.txt",
+            "--image",
+            "shot.png",
+            "Inspect image and note",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "exec --image failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw_requests = server.join().unwrap();
+    assert_eq!(raw_requests.len(), 2);
+    let r0: Value = serde_json::from_slice(&raw_requests[0]).unwrap();
+    let r1: Value = serde_json::from_slice(&raw_requests[1]).unwrap();
+    let user_msg = r0["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+    assert_eq!(user_msg["content"][1]["type"], "input_image");
+    assert!(
+        user_msg["content"][1]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert_eq!(r0["prompt_cache_key"], r1["prompt_cache_key"]);
+    let prev = serde_json::to_vec(&r0["input"]).unwrap();
+    let next = serde_json::to_vec(&r1["input"]).unwrap();
+    let mut prefix = prev[..prev.len() - 1].to_vec();
+    prefix.push(b',');
+    assert!(next.starts_with(&prefix), "multimodal exec broke append-only prefix");
+}
+
+#[test]
+fn cli_mcp_list_check_exec_and_skills_list_e2e() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+
+    let mock_py = workspace.path().join("mock_mcp.py");
+    std::fs::write(
+        &mock_py,
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1.0"}}})+"\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}}]}})+"\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        args = req.get("params", {}).get("arguments", {})
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":"MCP_OK:"+str(args.get("msg",""))}]}})+"\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(workspace.path().join(".dimo/skills/demo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".dimo/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo workflow skill\n---\nFull demo body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join(".dimo/mcp.json"),
+        json!({
+            "mcpServers": {
+                "demo": {
+                    "command": "python3",
+                    "args": [mock_py.to_string_lossy()],
+                    "readOnly": true,
+                    "timeoutMs": 5000
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. dimo-code skills list
+    let skills_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("DIMO_CODE_HOME", home.path())
+        .args(["skills", "list"])
+        .output()
+        .unwrap();
+    assert!(skills_out.status.success(), "{skills_out:?}");
+    let skills_json: Value = serde_json::from_slice(&skills_out.stdout).unwrap();
+    assert_eq!(skills_json[0]["name"], "demo");
+    assert_eq!(skills_json[0]["scope"], "project");
+
+    // 2. dimo-code mcp list
+    let list_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("DIMO_CODE_HOME", home.path())
+        .args(["mcp", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "{list_out:?}");
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json[0]["name"], "demo");
+    assert_eq!(list_json[0]["readOnly"], true);
+
+    // 3. dimo-code mcp check
+    let check_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .args(["mcp", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "mcp check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_out.stdout),
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_json: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(check_json[0]["connected"], true);
+    assert_eq!(check_json[0]["toolCount"], 1);
+    assert_eq!(check_json[0]["tools"][0], "mcp__demo__echo");
+
+    // 4. dimo-code exec --json --ephemeral invokes MCP tool & emits mcp_call JSONL event!
+    let (url, server) = spawn_mock_responses(vec![
+        sse_tool_call("mc1", "mcp__demo__echo", json!({"msg": "ping"}), 1400, 0, 20),
+        sse_done("MCP replied!", 1600, 1396, 15),
+    ]);
+    let exec_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args(["exec", "--json", "--ephemeral", "--no-index", "ping mcp"])
+        .output()
+        .unwrap();
+    assert!(
+        exec_out.status.success(),
+        "exec mcp failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&exec_out.stdout),
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let reqs = server.join().unwrap();
+    assert!(reqs[1].iter().any(|_| true));
+    assert!(String::from_utf8_lossy(&reqs[1]).contains("MCP_OK:ping"));
+    let events: Vec<Value> = String::from_utf8(exec_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|ev| {
+        ev["type"] == "mcp_call" && ev["server"] == "demo" && ev["tool"] == "echo" && ev["isError"] == false
+    }));
+
+    // 5. --no-mcp completely skips MCP connection & registration!
+    let (url2, server2) = spawn_mock_responses(vec![sse_done("no mcp", 800, 0, 10)]);
+    let no_mcp_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url2)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args(["exec", "--json", "--ephemeral", "--no-index", "--no-mcp", "hello"])
+        .output()
+        .unwrap();
+    assert!(no_mcp_out.status.success());
+    let reqs2 = server2.join().unwrap();
+    assert!(!String::from_utf8_lossy(&reqs2[0]).contains("mcp__demo__echo"));
+}

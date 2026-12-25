@@ -150,6 +150,9 @@ pub(crate) struct ExecArgs {
     /// 继续最近一次会话（与 --ephemeral 互斥）
     #[arg(short = 'c', long = "continue", conflicts_with_all = ["ephemeral", "resume"])]
     pub again: bool,
+    /// 附加本地图片（PNG/JPEG/WebP/GIF，可重复传入多张）
+    #[arg(long, value_name = "PATH")]
+    pub image: Vec<std::path::PathBuf>,
     /// 任务提示词；传入 `-` 或管道输入则从 stdin 读取
     pub prompt: Vec<String>,
 }
@@ -282,6 +285,15 @@ pub(crate) fn run_exec(
     }
 
     let question = read_exec_prompt(&args.prompt)?;
+    let mut loaded_images = Vec::with_capacity(args.image.len());
+    for img_path in &args.image {
+        let full = if img_path.is_absolute() {
+            img_path.clone()
+        } else {
+            cwd.join(img_path)
+        };
+        loaded_images.push(dimo_core::attachments::load_image(&full)?);
+    }
     let (provider, model): (&Provider, &str) = cfg.select(provider_arg.as_deref(), &args.model)?;
 
     let mut history = if ephemeral {
@@ -324,6 +336,32 @@ pub(crate) fn run_exec(
     }
     if args.workspace_context {
         policy.enable_workspace_context();
+    }
+    if !args.no_mcp {
+        let mcp_cfgs = dimo_core::mcp::load_mcp_configs(cwd, &cfg.mcp_servers);
+        if !mcp_cfgs.is_empty() {
+            let registry = Arc::new(dimo_core::mcp::McpRegistry::connect(&mcp_cfgs, cwd));
+            policy.enable_mcp(registry);
+        }
+    }
+    let skills = dimo_core::skills::SkillRegistry::discover(cwd, home);
+    let skills_catalog = skills.catalog_index();
+    if !skills.is_empty() {
+        policy.enable_skills(Arc::new(skills));
+    }
+    let mut memory_snapshot = String::new();
+    if (args.allow_project_context
+        || args.workspace_context
+        || cwd.join(".dimo").join("memory.md").exists())
+        && let Ok(mem_store) = dimo_core::memory_store::MemoryStore::open(cwd, home, ephemeral)
+    {
+        memory_snapshot = mem_store.startup_snapshot().to_owned();
+        policy.enable_memory_store(Arc::new(mem_store));
+    }
+    if cwd.join(".git").exists()
+        && (args.allow_project_context || args.workspace_context || !args.allow_read.is_empty())
+    {
+        policy.enable_git_tools(matches!(mode, Mode::Agent) && perm_mode.allows_shell());
     }
 
     let router = ModelRouter::new(
@@ -457,6 +495,14 @@ pub(crate) fn run_exec(
     }
     if shell_enabled {
         system.push_str("\nWhen verification or build commands are needed, call run_shell alone (never batch with other tools).");
+    }
+    if !skills_catalog.is_empty() {
+        system.push('\n');
+        system.push_str(skills_catalog.trim_end());
+    }
+    if !memory_snapshot.is_empty() {
+        system.push('\n');
+        system.push_str(memory_snapshot.trim_end());
     }
 
     let context_window = Chat::resolve_context_window(args.context_window, provider, cfg, model);
@@ -609,6 +655,24 @@ pub(crate) fn run_exec(
                 }));
             }
         }
+        ExtendedDiagnostic::McpCall {
+            step,
+            call_id,
+            server,
+            tool,
+            elapsed_ms,
+            is_error,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "mcp_call",
+                "step": step,
+                "id": call_id,
+                "server": server,
+                "tool": tool,
+                "elapsedMs": elapsed_ms,
+                "isError": is_error,
+            }));
+        }
         _ => {}
     }));
 
@@ -663,9 +727,9 @@ pub(crate) fn run_exec(
         _ => {}
     });
 
-    history
-        .messages
-        .push(json!({"role": "user", "content": question}));
+    history.messages.push(
+        dimo_core::attachments::user_message_with_images(&question, &loaded_images),
+    );
     let start = Instant::now();
     if json_mode {
         record(json!({

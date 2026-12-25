@@ -200,6 +200,11 @@ impl Layout {
                 .and_then(|row| {
                     row["content"]
                         .as_str()
+                        .or_else(|| {
+                            row["content"].as_array().and_then(|parts| {
+                                parts.iter().find_map(|p| p["text"].as_str())
+                            })
+                        })
                         .or_else(|| row["parts"][0]["text"].as_str())
                 })
                 .unwrap_or_default()

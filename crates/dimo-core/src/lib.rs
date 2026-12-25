@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
+pub mod attachments;
 pub mod config;
+pub mod mcp;
+pub mod memory_store;
 pub mod runtime;
 pub mod session;
+pub mod skills;
 pub mod tools;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod transaction;
