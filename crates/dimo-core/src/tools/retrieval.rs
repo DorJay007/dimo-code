@@ -86,7 +86,9 @@ struct Doc {
 pub(super) struct Index(BTreeMap<String, Doc>);
 impl Index {
     pub(super) fn build(files: &BTreeMap<String, String>) -> Self {
-        let definition=regex::Regex::new(r"^\s*(?:(?:pub|export|default|async|public|static)\s+)*(?:fn|def|func|function|struct|class|enum|trait|interface|type|const)\s+([\w$]+)").unwrap();
+        static DEFINITION: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^\s*(?:(?:pub|export|default|async|public|static)\s+)*(?:fn|def|func|function|struct|class|enum|trait|interface|type|const)\s+([\w$]+)").ok()
+        });
         let mut docs = BTreeMap::new();
         for (path, text) in files {
             let mut doc = Doc::default();
@@ -104,7 +106,7 @@ impl Index {
                     }
                 });
                 if line.len() <= 512
-                    && let Some(cap) = definition.captures(line)
+                    && let Some(cap) = DEFINITION.as_ref().and_then(|re| re.captures(line))
                 {
                     tokens(&cap[1], |t| {
                         let term = doc.terms.entry(t).or_default();

@@ -324,7 +324,9 @@ fn tokenize_for_diff(text: &str) -> Vec<&str> {
                 i += 1;
             }
         } else {
-            let ch = text[i..].chars().next().unwrap();
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
             i += ch.len_utf8();
         }
         tokens.push(&text[start..i]);

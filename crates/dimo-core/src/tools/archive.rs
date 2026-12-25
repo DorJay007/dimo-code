@@ -32,7 +32,11 @@ impl Policy {
     }
     pub fn forget_history_slices(&self) {
         if let Some(archive) = &self.archive {
-            archive.entries.lock().unwrap().clear();
+            archive
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
     }
     pub(crate) async fn archive_history(
@@ -47,7 +51,7 @@ impl Policy {
         if let Some(entry) = archive
             .entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|entry| entry.key == key)
         {
@@ -79,7 +83,7 @@ impl Policy {
         .await??;
         self.ensure_active()?;
         let handle = entry.handle.clone();
-        let mut entries = archive.entries.lock().unwrap();
+        let mut entries = archive.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.push_back(entry);
         if entries.len() > archive.capacity {
             entries.pop_front();
@@ -95,7 +99,7 @@ impl Policy {
             None
         };
         let file = {
-            let entries = archive.entries.lock().unwrap();
+            let entries = archive.entries.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = entries.iter().find(|entry| {
                 args["handle"] == entry.handle
                     && entry.revision.as_ref().is_none_or(|version| {

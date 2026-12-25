@@ -65,8 +65,8 @@ pub fn risk(command: &str) -> Risk {
     }
 }
 
-static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").unwrap()
+static ANSI: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").ok()
 });
 
 fn detect_tool_family(command: &str) -> (&str, &str) {
@@ -136,7 +136,10 @@ fn is_critical_diagnostic(line: &str, trimmed: &str) -> bool {
 }
 
 pub fn compress(command: &str, raw: &str) -> String {
-    let clean = ANSI.replace_all(raw, "");
+    let clean = match ANSI.as_ref() {
+        Some(re) => re.replace_all(raw, ""),
+        None => std::borrow::Cow::Borrowed(raw),
+    };
     let mut result = String::new();
     let mut previous = "";
     let mut hidden = 0usize;
@@ -321,7 +324,7 @@ struct Job {
 
 impl Job {
     fn mark_done(&self) {
-        let mut finished = self.done.0.lock().unwrap();
+        let mut finished = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
         *finished = true;
         self.done.1.notify_all();
     }
@@ -339,12 +342,16 @@ impl Job {
 
     fn wait_done(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        let mut finished = self.done.0.lock().unwrap();
+        let mut finished = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*finished {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (guard, wait_res) = self.done.1.wait_timeout(finished, remaining).unwrap();
+            let (guard, wait_res) = self
+                .done
+                .1
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
             finished = guard;
             if wait_res.timed_out() {
                 break;
@@ -732,7 +739,13 @@ impl Drop for Cancel {
 impl Session {
     pub fn stop_all(&self) {
         self.closed.store(true, Ordering::Release);
-        let jobs: Vec<Arc<Job>> = self.jobs.lock().unwrap().values().cloned().collect();
+        let jobs: Vec<Arc<Job>> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
         for job in &jobs {
             job.signal_stop();
         }
@@ -755,12 +768,17 @@ impl Session {
             let job = Arc::new(Job::default());
             let output;
             {
-                let mut jobs = self.jobs.lock().unwrap();
+                let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 ensure!(
                     !self.closed.load(Ordering::Acquire)
                         && jobs
                             .values()
-                            .filter(|job| job.result.lock().unwrap().is_none())
+                            .filter(|job| {
+                                job.result
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .is_none()
+                            })
                             .count()
                             < 8,
                     "shell unavailable or busy"
@@ -788,10 +806,13 @@ impl Session {
                     observer,
                 )
                 .unwrap_or_else(|error| json!({"handle":id,"error":error.to_string()}).to_string());
-                *job.result.lock().unwrap() = Some(result.clone());
+                *job.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
                 let _ = sender.send(result);
             }) {
-                self.jobs.lock().unwrap().remove(&handle);
+                self.jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&handle);
                 return Err(error.into());
             }
             if background {
@@ -804,21 +825,26 @@ impl Session {
         let job = self
             .jobs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
             .cloned()
             .context("unknown shell handle")?;
         if call.name == "output_slice" {
             let path = self.dir.path().join(&handle);
-            let start = args["start_line"].as_u64().unwrap();
-            let count = args["line_count"].as_u64().unwrap();
+            let start = args["start_line"].as_u64().context("expected start_line")?;
+            let count = args["line_count"].as_u64().context("expected line_count")?;
             return tokio::task::spawn_blocking(move || slice(File::open(path)?, start, count))
                 .await?;
         }
         if call.name == "shell_kill" {
             job.signal_stop();
         }
-        Ok(job.result.lock().unwrap().clone().unwrap_or_else(running))
+        Ok(job
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(running))
     }
 }
 
@@ -849,7 +875,9 @@ fn execute(
     observer: Option<ExtendedObserver>,
 ) -> Result<String> {
     use std::process::{Command, Stdio};
-    let cmd = call.arguments["command"].as_str().unwrap();
+    let cmd = call.arguments["command"]
+        .as_str()
+        .context("expected command")?;
     let timeout = Duration::from_millis(call.arguments["timeout_ms"].as_u64().unwrap_or(30000));
     let mut process = Command::new("/bin/sh");
     crate::process_group::configure_process_group(&mut process);

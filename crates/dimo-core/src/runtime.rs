@@ -1172,10 +1172,10 @@ async fn run_active(
                 }
                 Slot::Subagent => {
                     was_intercepted[idx] = true;
-                    results.push(sub_iter.next().expect("subagent result matches call index"));
+                    results.push(sub_iter.next().context("子代理工具结果缺失")?);
                 }
                 Slot::Live => {
-                    results.push(live_iter.next().expect("live result matches call index"));
+                    results.push(live_iter.next().context("工具执行结果缺失")?);
                 }
             }
         }
@@ -1577,10 +1577,19 @@ impl Provider {
         body.insert("model".into(), json!(t.model));
         if let Some(schema) = t.policy.schema(chat) {
             let schema = if native {
-                let mut declarations:Vec<_>=schema.as_array().unwrap().iter().map(|tool|{
-                    let parameters=if self.protocol==Anthropic{"input_schema"}else{"parametersJsonSchema"};
-                    json!({"name":tool["name"],"description":tool["description"],(parameters):tool["parameters"]})
-                }).collect();
+                let mut declarations: Vec<_> = schema
+                    .as_array()
+                    .context("工具定义格式无效")?
+                    .iter()
+                    .map(|tool| {
+                        let parameters = if self.protocol == Anthropic {
+                            "input_schema"
+                        } else {
+                            "parametersJsonSchema"
+                        };
+                        json!({"name":tool["name"],"description":tool["description"],(parameters):tool["parameters"]})
+                    })
+                    .collect();
                 if self.protocol == Anthropic {
                     if cache_enabled && let Some(last) = declarations.last_mut() {
                         last["cache_control"] = json!({"type":"ephemeral"});
@@ -1919,12 +1928,11 @@ impl TextProvider for Provider {
             .await
         {
             Err(error)
-                if retention_sent.is_some()
+                if let Some(retention) = retention_sent
                     && error
                         .downcast_ref::<RequestError>()
                         .is_some_and(|req_err| req_err.code == "cacheRetentionUnsupported") =>
             {
-                let retention = retention_sent.unwrap();
                 self.mark_retention_unsupported(t.model);
                 t.policy.diagnose(ExtendedDiagnostic::CacheRetentionFallback {
                     model: t.model.to_owned(),

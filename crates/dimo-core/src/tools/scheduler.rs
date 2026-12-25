@@ -224,8 +224,9 @@ impl Policy {
                     >(Vec::new());
                 }
                 let worker = self.project.as_ref().context("项目未授权")?;
-                if project_queries.len() == 1 {
-                    let q = project_queries.pop().unwrap();
+                if project_queries.len() == 1
+                    && let Some(q) = project_queries.pop()
+                {
                     let res = worker
                         .submit_batch(Some(q), Vec::new(), Some(group.clone()))
                         .await

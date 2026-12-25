@@ -958,7 +958,11 @@ impl Policy {
             .chain(["create_file","delete_file","rename_file"].into_iter().filter(|name|self.project_edits() && self.edit_enabled(name)).map(|name|{
                 let mut properties=json!({"path":{"type":"string"}});
                 if name!="delete_file" {properties[if name=="create_file"{"content"}else{"to"}]=json!({"type":"string"});}
-                json!({"name":name,"description":"Propose for human review. Read sources with read_file first. Destination must not exist. Batch only with file lifecycle tools.","parameters":{"type":"object","properties":properties,"required":properties.as_object().unwrap().keys().collect::<Vec<_>>(),"additionalProperties":false}})
+                let required: Vec<_> = properties
+                    .as_object()
+                    .map(|obj| obj.keys().collect())
+                    .unwrap_or_default();
+                json!({"name":name,"description":"Propose for human review. Read sources with read_file first. Destination must not exist. Batch only with file lifecycle tools.","parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
             }))
             .chain((self.project_edits() || !self.editable.is_empty()).then(|| json!({
                 "name":"propose_edits",
@@ -1095,17 +1099,16 @@ impl Policy {
         let access = self.access(&call.name).context("未授权的工具")?;
         if access == Access::History {
             shell::validate(call)?;
+            let archive = self.archive.as_ref().context("未开启历史切片")?;
             return Ok((
-                json!({"history":self.archive.as_ref().unwrap().id,"localProject":self.project.as_ref().map(|worker|&worker.id)}),
+                json!({"history":archive.id,"localProject":self.project.as_ref().map(|worker|&worker.id)}),
                 Prepared::History,
             ));
         }
         if access == Access::Session {
             shell::validate(call)?;
-            return Ok((
-                json!({"shell":self.shell.as_ref().unwrap().id}),
-                Prepared::Session,
-            ));
+            let shell = self.shell.as_ref().context("未开启 Shell 会话")?;
+            return Ok((json!({"shell":shell.id}), Prepared::Session));
         }
         if access == Access::Project {
             engine::validate(call)?;

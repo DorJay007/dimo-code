@@ -633,8 +633,9 @@ impl Feed {
             detail_section: format!("调用参数\n{params}\n\n状态\n执行中…"),
         };
 
-        let entry_idx = if self.can_merge_exploration() {
-            let group = self.active_exploration.as_mut().unwrap();
+        let entry_idx = if self.can_merge_exploration()
+            && let Some(group) = self.active_exploration.as_mut()
+        {
             group.items.push(new_item);
             group.entry_index
         } else {
@@ -836,8 +837,9 @@ impl Feed {
             elapsed_ms,
             detail_section,
         };
-        let entry_idx = if self.can_merge_exploration() {
-            let group = self.active_exploration.as_mut().unwrap();
+        let entry_idx = if self.can_merge_exploration()
+            && let Some(group) = self.active_exploration.as_mut()
+        {
             group.items.push(completed_item);
             group.entry_index
         } else {

@@ -137,9 +137,10 @@ pub(super) fn map_with_counter(
     let count = stops.partition_point(|end| {
         *end == 0
             || counter(&lines[..*end]) <= tokens
-                && serde_json::to_vec(&lines[..*end]).unwrap().len() + 64 <= budget
+                && serde_json::to_vec(&lines[..*end])
+                    .is_ok_and(|bytes| bytes.len() + 64 <= budget)
     });
-    let end = stops[count - 1];
+    let end = stops.get(count.saturating_sub(1)).copied().unwrap_or(0);
     json!({"map":&lines[..end],"tokenUpperBound":if end==0{0}else{counter(&lines[..end])},"clipped":end<lines.len()})
 }
 
