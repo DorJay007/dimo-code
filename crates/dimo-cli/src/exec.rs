@@ -4,7 +4,9 @@ use clap::Args as ClapArgs;
 use dimo_core::{
     config::{Config, Provider},
     runtime::{
-        self, BudgetExceeded, BudgetGuardrails, Detail, Event, ExtendedDiagnostic, ModelRouter,
+        self, BudgetExceeded, BudgetGuardrails, DEFAULT_CONTEXT_SOFT_CAP_TOKENS,
+        DEFAULT_FILE_READ_THRESHOLD_BYTES, DEFAULT_INGRESS_THRESHOLD_BYTES, Detail, Event,
+        ExtendedDiagnostic, HandoffCapsule, IngressConfig, ModelRouter, ObservationStore,
         RequestError, SubagentConfig, Turn, Usage, VerifyConfig, WorkflowSnapshot,
     },
     session::{Store, new_id},
@@ -108,6 +110,24 @@ pub(crate) struct ExecArgs {
     /// 模型上下文窗口（Token）
     #[arg(long)]
     pub context_window: Option<usize>,
+    /// 防降智活跃上下文软上限（Token，默认 48000，与 75% 窗口取较小值触发批量冷凝）
+    #[arg(long)]
+    pub context_soft_cap: Option<usize>,
+    /// 入口蒸馏阈值（字节，默认 4096；超过时零延迟归档至 ObservationStore 并提取结构化摘要）
+    #[arg(long)]
+    pub ingress_threshold: Option<usize>,
+    /// 显式开启入口 Tier 3 辅助模型蒸馏（需配置 --aux-model；默认关闭，0 额外延迟）
+    #[arg(long)]
+    pub ingress_distill_aux: bool,
+    /// OpenAI Responses prompt_cache_retention（如 24h / in_memory；不支持时 HTTP 400 自动降级）
+    #[arg(long)]
+    pub cache_retention: Option<String>,
+    /// 结束后导出零失真里程碑交接胶囊 JSON 路径
+    #[arg(long, value_name = "PATH")]
+    pub handoff_out: Option<std::path::PathBuf>,
+    /// 从里程碑交接胶囊 JSON 启动全新干净上下文（新 cache_session_id）
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["resume", "again"])]
+    pub handoff_in: Option<std::path::PathBuf>,
     /// 编辑后启用轻量编译/静态检查（仅在 permission-mode 为 auto/full 且启用 Shell 时生效）
     #[arg(long)]
     pub post_edit_check: bool,
@@ -296,7 +316,33 @@ pub(crate) fn run_exec(
     }
     let (provider, model): (&Provider, &str) = cfg.select(provider_arg.as_deref(), &args.model)?;
 
-    let mut history = if ephemeral {
+    let mut history = if let Some(ref handoff_path) = args.handoff_in {
+        let full = if handoff_path.is_absolute() {
+            handoff_path.clone()
+        } else {
+            cwd.join(handoff_path)
+        };
+        let capsule = HandoffCapsule::load(&full)?;
+        let mut h = dimo_core::session::History {
+            messages: capsule.to_seed_messages(),
+            cache_session_id: new_id(),
+            workflow: None,
+            ..Default::default()
+        };
+        let mut wf = WorkflowSnapshot {
+            phase: capsule.phase,
+            plan: dimo_core::runtime::TaskPlan {
+                steps: capsule.remaining_steps.clone(),
+            },
+            ..Default::default()
+        };
+        for c in &capsule.active_constraints {
+            wf.constraints
+                .add_or_update(c.id.clone(), c.text.clone(), None, None, c.turn_added);
+        }
+        h.workflow = serde_json::to_value(wf).ok();
+        h
+    } else if ephemeral {
         Default::default()
     } else {
         let source = if args.again {
@@ -320,6 +366,18 @@ pub(crate) fn run_exec(
     let out_id = new_id();
     let session_id = history.effective_cache_session_id(&out_id);
     policy.set_cache_session_id(session_id);
+    policy.set_context_soft_cap(
+        args.context_soft_cap
+            .or(cfg.context_soft_cap)
+            .or(Some(DEFAULT_CONTEXT_SOFT_CAP_TOKENS)),
+    );
+    policy.set_cache_retention(
+        args.cache_retention
+            .clone()
+            .or_else(|| provider.cache_retention.clone())
+            .or_else(|| cfg.cache_retention.clone()),
+    );
+    policy.set_freeze_tools(true);
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if matches!(mode, Mode::Agent) && !args.allow_edit.is_empty() {
@@ -410,7 +468,30 @@ pub(crate) fn run_exec(
             )
         });
     if args.workflow || verify_cfg.is_some() || restored_workflow.is_some() {
+        if let Some(ref wf) = restored_workflow {
+            for c in wf.constraints.active() {
+                policy.update_constraint(&c.id, &c.text, None, None, c.turn_added);
+            }
+        }
         policy.enable_workflow(restored_workflow, verify_cfg);
+    }
+    if policy.enabled() {
+        let obs_store = if ephemeral {
+            Arc::new(ObservationStore::new_memory())
+        } else {
+            Arc::new(ObservationStore::new_persistent(
+                home.join("observations").join(&out_id),
+            ))
+        };
+        policy.enable_observation_store(obs_store);
+        policy.set_ingress_config(IngressConfig {
+            enabled: true,
+            threshold_bytes: args
+                .ingress_threshold
+                .unwrap_or(DEFAULT_INGRESS_THRESHOLD_BYTES),
+            file_read_threshold_bytes: DEFAULT_FILE_READ_THRESHOLD_BYTES,
+            distill_aux: args.ingress_distill_aux,
+        });
     }
 
     let applied_edits = Arc::new(AtomicUsize::new(0));
@@ -673,6 +754,55 @@ pub(crate) fn run_exec(
                 "isError": is_error,
             }));
         }
+        ExtendedDiagnostic::PrefixDrift(drift) if json_mode => {
+            let _ = record(json!({
+                "type": "prefix_drift",
+                "step": drift.step,
+                "segment": drift.segment,
+                "messageIndex": drift.message_index,
+                "previousHash": drift.previous_hash,
+                "currentHash": drift.current_hash,
+            }));
+        }
+        ExtendedDiagnostic::IngressDistilled {
+            step,
+            call_id,
+            tool_name,
+            tier,
+            raw_bytes,
+            distilled_bytes,
+            obs_id,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "ingress_distilled",
+                "step": step,
+                "id": call_id,
+                "name": tool_name,
+                "tier": tier,
+                "rawBytes": raw_bytes,
+                "distilledBytes": distilled_bytes,
+                "obsId": obs_id,
+            }));
+        }
+        ExtendedDiagnostic::CacheRetentionFallback { model, retention } if json_mode => {
+            let _ = record(json!({
+                "type": "cache_retention_fallback",
+                "model": model,
+                "retention": retention,
+            }));
+        }
+        ExtendedDiagnostic::Stage1Compacted {
+            step,
+            masked_count,
+            bytes_saved,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "stage1_compacted",
+                "step": step,
+                "maskedCount": masked_count,
+                "bytesSaved": bytes_saved,
+            }));
+        }
         _ => {}
     }));
 
@@ -885,6 +1015,18 @@ pub(crate) fn run_exec(
         store.save(&out_id, &history)?;
     }
 
+    let mut handoff_bytes: Option<usize> = None;
+    if let Some(ref handoff_out) = args.handoff_out {
+        let full = if handoff_out.is_absolute() {
+            handoff_out.clone()
+        } else {
+            cwd.join(handoff_out)
+        };
+        let capsule = HandoffCapsule::build(&policy, &history.messages, None);
+        handoff_bytes = Some(capsule.estimated_bytes());
+        capsule.save(&full)?;
+    }
+
     if json_mode {
         let role_usage = policy.role_usage();
         let exceeded = budget_exceeded.lock().ok().and_then(|guard| guard.clone());
@@ -906,6 +1048,9 @@ pub(crate) fn run_exec(
         }
         if let Some(ex) = exceeded {
             end["budgetExceeded"] = json!(ex);
+        }
+        if let Some(bytes) = handoff_bytes {
+            end["handoffBytes"] = json!(bytes);
         }
         record(end)?;
     } else {

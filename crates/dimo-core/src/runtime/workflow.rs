@@ -1,4 +1,4 @@
-use super::ExtendedDiagnostic;
+use super::{ConstraintLedger, ExtendedDiagnostic};
 use crate::tools::{Call, Policy, shell};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,8 @@ pub struct WorkflowSnapshot {
     pub last_verify_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_verify_summary: Option<String>,
+    #[serde(default)]
+    pub constraints: ConstraintLedger,
 }
 
 impl WorkflowSnapshot {
@@ -162,6 +164,22 @@ pub(crate) fn schema() -> Value {
                             }
                         }
                     }
+                },
+                "constraints": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "description": "Optional active constraints to add or supersede old conflicting constraints.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "text"],
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "text": {"type": "string", "minLength": 1, "maxLength": 240},
+                            "supersedes": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "reason": {"type": "string", "maxLength": 160}
+                        }
+                    }
                 }
             }
         }
@@ -170,9 +188,20 @@ pub(crate) fn schema() -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ConstraintUpdateArg {
+    id: String,
+    text: String,
+    supersedes: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdatePlanArgs {
     phase: Option<TaskPhase>,
     steps: Vec<PlanStep>,
+    #[serde(default)]
+    constraints: Vec<ConstraintUpdateArg>,
 }
 
 pub(crate) fn validate(call: &Call) -> Result<()> {
@@ -203,7 +232,25 @@ pub(crate) fn apply_update(policy: &Policy, call: &Call, step_num: u32) -> Resul
         } else if wf.phase == TaskPhase::Plan && !wf.plan.steps.is_empty() {
             wf.phase = TaskPhase::Execute;
         }
+        for c in &args.constraints {
+            wf.constraints.add_or_update(
+                c.id.clone(),
+                c.text.clone(),
+                c.supersedes.as_deref(),
+                c.reason.as_deref(),
+                step_num,
+            );
+        }
     })?;
+    for c in &args.constraints {
+        policy.update_constraint(
+            &c.id,
+            &c.text,
+            c.supersedes.as_deref(),
+            c.reason.as_deref(),
+            step_num,
+        );
+    }
     policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
         step: step_num,
         phase: snapshot.phase,

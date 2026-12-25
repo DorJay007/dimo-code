@@ -82,6 +82,13 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         takes_arg: false,
     },
     SlashCommand {
+        primary: "/handoff",
+        aliases: &["/交接"],
+        usage: "/handoff [说明]",
+        description: "打包零失真里程碑胶囊并开启满血干净新上下文",
+        takes_arg: false,
+    },
+    SlashCommand {
         primary: "/theme",
         aliases: &["/主题"],
         usage: "/theme [auto|dark|light|ansi]",

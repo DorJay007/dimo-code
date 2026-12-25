@@ -615,6 +615,12 @@ impl App {
                 self.telemetry
                     .record_loop_guard_interception(estimated_tokens_saved);
             }
+            runtime::ExtendedDiagnostic::PrefixDrift(drift) => {
+                self.notify(format!(
+                    "⚠ PrefixDrift at step {} ({})",
+                    drift.step, drift.segment
+                ));
+            }
             _ => {}
         }
     }
@@ -1437,6 +1443,27 @@ impl App {
                 *history = History::default();
                 self.load(history);
                 return Ok(false);
+            }
+            "/handoff" | "/交接" => {
+                let (policy, _) = chat.prepare()?;
+                let note = (!arg.trim().is_empty()).then_some(arg.trim());
+                let capsule =
+                    runtime::HandoffCapsule::build(&policy, &history.messages, note);
+                let bytes = capsule.estimated_bytes();
+                let constraints_n = capsule.active_constraints.len();
+                let steps_n = capsule.remaining_steps.len();
+                let pitfalls_n = capsule.pitfall_lessons.len();
+                let obs_n = capsule.observation_pointers.len();
+                *history = History {
+                    messages: capsule.to_seed_messages(),
+                    cache_session_id: new_id(),
+                    workflow: history.workflow.clone(),
+                    ..Default::default()
+                };
+                self.load(history);
+                format!(
+                    "已生成里程碑交接胶囊并开启满血干净上下文（{bytes} B · {constraints_n} 活跃约束 · {steps_n} 剩余步骤 · {pitfalls_n} 避坑结论 · {obs_n} 观测句柄）"
+                )
             }
             "/sessions" | "/resume" if chat.args.no_session => bail!("本次已禁用磁盘会话"),
             "/sessions" => {
@@ -2665,6 +2692,7 @@ mod tests {
                 cache_reported: true,
                 cache_write_tokens: None,
                 output_tokens: 520,
+                ..Default::default()
             }));
             let mut stats = runtime::ContextStats::default();
             stats.used = 34_000;
@@ -3168,6 +3196,7 @@ mod tests {
                         cache_reported: true,
                         cache_write_tokens: None,
                         output_tokens: 300,
+                        ..Default::default()
                     },
                 },
             });
@@ -3183,6 +3212,7 @@ mod tests {
                         cache_reported: true,
                         cache_write_tokens: None,
                         output_tokens: 180,
+                        ..Default::default()
                     },
                 },
             });
@@ -3198,6 +3228,7 @@ mod tests {
                         cache_reported: true,
                         cache_write_tokens: Some(9_000),
                         output_tokens: 400,
+                        ..Default::default()
                     },
                 },
             });
@@ -3371,6 +3402,7 @@ mod tests {
                         cache_reported: true,
                         cache_write_tokens: None,
                         output_tokens: 100,
+                        ..Default::default()
                     },
                 },
             });

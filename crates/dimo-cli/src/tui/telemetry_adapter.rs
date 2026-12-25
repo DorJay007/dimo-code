@@ -956,6 +956,7 @@ mod tests {
                 cache_reported: true,
                 cache_write_tokens: Some(8_000),
                 output_tokens: 400,
+                ..Default::default()
             },
         );
         assert!(tel.turns[0].cliff.is_none());
@@ -971,6 +972,7 @@ mod tests {
                 cache_reported: true,
                 cache_write_tokens: None,
                 output_tokens: 300,
+                ..Default::default()
             },
         );
         assert!(tel.turns[1].cliff.is_none());
@@ -986,6 +988,7 @@ mod tests {
                 cache_reported: true,
                 cache_write_tokens: None,
                 output_tokens: 200,
+                ..Default::default()
             },
         );
         assert!(tel.turns[2].cliff.is_none());
@@ -1001,6 +1004,7 @@ mod tests {
                 cache_reported: true,
                 cache_write_tokens: Some(10_000),
                 output_tokens: 350,
+                ..Default::default()
             },
         );
         let cliff = tel.turns[3].cliff.expect("expected cache cliff");
@@ -1029,6 +1033,7 @@ mod tests {
                 cache_reported: true,
                 cache_write_tokens: None,
                 output_tokens: 500,
+                ..Default::default()
             },
         );
         tel.record_context_diag(12_000, 20_000, 2, false, 0);
