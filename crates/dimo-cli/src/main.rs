@@ -533,6 +533,7 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
         .messages
         .push(json!({"role":"user","content":question}));
     let id = new_id();
+    policy.set_cache_session_id(history.effective_cache_session_id(&id));
     let start = Instant::now();
     if ndjson {
         record(

@@ -11,6 +11,7 @@ mod performance {
 use super::Call;
 use anyhow::{Context, Result, ensure};
 use notify::{RecursiveMode, Watcher};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -655,11 +656,26 @@ pub(super) struct Revision {
     pub files: BTreeMap<String, store::Key>,
 }
 
+enum JobReply {
+    Single(oneshot::Sender<Result<(String, Revision)>>),
+    Many(oneshot::Sender<Result<Vec<(String, Revision)>>>),
+}
+
 struct Job {
     batch: Option<Arc<()>>,
     query: Option<(Call, usize)>,
+    batch_queries: Vec<(Call, usize)>,
     paths: Vec<String>,
-    reply: oneshot::Sender<Result<(String, Revision)>>,
+    modified: Vec<String>,
+    reply: JobReply,
+}
+impl Job {
+    fn is_closed(&self) -> bool {
+        match &self.reply {
+            JobReply::Single(tx) => tx.is_closed(),
+            JobReply::Many(tx) => tx.is_closed(),
+        }
+    }
 }
 pub(super) struct Worker {
     pub counter: Arc<Mutex<TokenCounter>>,
@@ -695,7 +711,7 @@ impl Worker {
                     let Ok(first) = rx.recv() else {
                         return Ok(());
                     };
-                    if stop.load(Ordering::Acquire) || first.reply.is_closed() {
+                    if stop.load(Ordering::Acquire) || first.is_closed() {
                         return Ok(());
                     }
                     let pool = pool()?;
@@ -704,7 +720,14 @@ impl Worker {
                         match pool.install(|| Engine::open(&root, &home, false, &stop, true)) {
                             Ok(engine) => engine,
                             Err(error) => {
-                                let _ = first.reply.send(Err(error));
+                                match first.reply {
+                                    JobReply::Single(tx) => {
+                                        let _ = tx.send(Err(error));
+                                    }
+                                    JobReply::Many(tx) => {
+                                        let _ = tx.send(Err(error));
+                                    }
+                                }
                                 return Ok(());
                             }
                         };
@@ -717,7 +740,7 @@ impl Worker {
                             .map_or_else(|| rx.recv_timeout(Duration::from_millis(300)), Ok)
                         {
                             Ok(job) => {
-                                if job.reply.is_closed() {
+                                if job.is_closed() {
                                     continue;
                                 }
                                 // Reconcile ignore changes and deletions even when OS events are delayed.
@@ -726,15 +749,30 @@ impl Worker {
                                     .as_ref()
                                     .zip(last_batch.as_ref())
                                     .is_some_and(|(current, last)| Arc::ptr_eq(current, last));
-                                let refresh = if shared {
+                                let refresh = if !job.modified.is_empty() {
+                                    last_batch = None;
+                                    let _ = std::mem::take(&mut *dirty.lock().unwrap());
+                                    let abs_paths: Vec<std::path::PathBuf> = job
+                                        .modified
+                                        .iter()
+                                        .map(|rel| engine.ws.root.join(rel))
+                                        .collect();
+                                    pool.install(|| engine.refresh_paths(&stop, Some(&abs_paths)))
+                                } else if shared {
                                     Ok(())
                                 } else {
                                     last_batch = None;
                                     let mut pending = std::mem::take(&mut *dirty.lock().unwrap());
                                     let verify = _watch.is_none()
-                                        || job.query.is_none()
+                                        || (job.query.is_none() && job.batch_queries.is_empty())
                                         || engine.status.is_null()
                                         || job.query.as_ref().is_some_and(|(call, _)| {
+                                            matches!(
+                                                call.name.as_str(),
+                                                "read_file" | "file_outline" | "list_files"
+                                            )
+                                        })
+                                        || job.batch_queries.iter().any(|(call, _)| {
                                             matches!(
                                                 call.name.as_str(),
                                                 "read_file" | "file_outline" | "list_files"
@@ -742,27 +780,95 @@ impl Worker {
                                         });
                                     pool.install(|| pending.flush(&mut engine, &stop, verify))
                                 };
-                                let result = refresh.and_then(|_| {
-                                    last_batch = job.batch;
-                                    ensure!(
-                                        !stop.load(Ordering::Acquire) && !job.reply.is_closed(),
-                                        "已取消"
-                                    );
-                                    let mut revision = Revision {
-                                        cache_hit: false,
-                                        project: engine.ws.revision(),
-                                        files: job
-                                            .paths
-                                            .into_iter()
-                                            .filter_map(|path| {
-                                                let key = *engine.ws.cache.paths.get(&path)?;
-                                                Some((path, key))
-                                            })
-                                            .collect(),
-                                    };
-                                    let content = match job.query {
-                                        Some((mut call, budget)) => {
-                                            if call.name == "repo_map" {
+                                match job.reply {
+                                    JobReply::Single(reply) => {
+                                        let result = refresh.and_then(|_| {
+                                            last_batch = job.batch;
+                                            ensure!(
+                                                !stop.load(Ordering::Acquire) && !reply.is_closed(),
+                                                "已取消"
+                                            );
+                                            let mut revision = Revision {
+                                                cache_hit: false,
+                                                project: engine.ws.revision(),
+                                                files: job
+                                                    .paths
+                                                    .into_iter()
+                                                    .filter_map(|path| {
+                                                        let key = *engine.ws.cache.paths.get(&path)?;
+                                                        Some((path, key))
+                                                    })
+                                                    .collect(),
+                                            };
+                                            let content = match job.query {
+                                                Some((mut call, budget)) => {
+                                                    if call.name == "repo_map" {
+                                                        let current = tokenizer.lock().unwrap().clone();
+                                                        if !Arc::ptr_eq(&current, &engine.counter) {
+                                                            engine.counter = current;
+                                                            engine.results.retain(|(key, ..)| {
+                                                                !key.starts_with("[\"repo_map\",")
+                                                            });
+                                                        }
+                                                        if call.arguments.get("focus").is_none() {
+                                                            call.arguments["focus"] = json!(
+                                                                reads
+                                                                    .lock()
+                                                                    .unwrap()
+                                                                    .keys()
+                                                                    .take(32)
+                                                                    .collect::<Vec<_>>()
+                                                            );
+                                                        }
+                                                    }
+                                                    let path = (call.name == "read_file")
+                                                        .then(|| {
+                                                            call.arguments["path"]
+                                                                .as_str()
+                                                                .map(str::to_owned)
+                                                        })
+                                                        .flatten();
+                                                    let (result, hit) =
+                                                        engine.cached_request(call, budget)?;
+                                                    revision.cache_hit = hit;
+                                                    if let Some(path) = path
+                                                        && result["text"].as_str().is_some_and(|page| {
+                                                            !page.is_empty()
+                                                                || engine.ws.texts[&path].is_empty()
+                                                        })
+                                                    {
+                                                        revision.files.insert(
+                                                            path.clone(),
+                                                            engine.ws.cache.paths[&path],
+                                                        );
+                                                        let version = format!(
+                                                            "{:x}",
+                                                            <sha2::Sha256 as sha2::Digest>::digest(
+                                                                &engine.ws.texts[&path]
+                                                            )
+                                                        );
+                                                        reads
+                                                            .lock()
+                                                            .map_err(|_| anyhow::anyhow!("读取版本不可用"))?
+                                                            .insert(path, version);
+                                                    }
+                                                    result.to_string()
+                                                }
+                                                None => String::new(),
+                                            };
+                                            Ok((content, revision))
+                                        });
+                                        let _ = reply.send(result);
+                                    }
+                                    JobReply::Many(reply) => {
+                                        let result = refresh.and_then(|_| {
+                                            last_batch = job.batch;
+                                            ensure!(
+                                                !stop.load(Ordering::Acquire) && !reply.is_closed(),
+                                                "已取消"
+                                            );
+                                            // Sync tokenizer once before running immutable parallel queries.
+                                            if job.batch_queries.iter().any(|(c, _)| c.name == "repo_map") {
                                                 let current = tokenizer.lock().unwrap().clone();
                                                 if !Arc::ptr_eq(&current, &engine.counter) {
                                                     engine.counter = current;
@@ -770,55 +876,149 @@ impl Worker {
                                                         !key.starts_with("[\"repo_map\",")
                                                     });
                                                 }
-                                                if call.arguments.get("focus").is_none() {
-                                                    call.arguments["focus"] = json!(
-                                                        reads
-                                                            .lock()
-                                                            .unwrap()
-                                                            .keys()
-                                                            .take(32)
-                                                            .collect::<Vec<_>>()
-                                                    );
+                                            }
+                                            let default_focus: Vec<String> = reads
+                                                .lock()
+                                                .unwrap()
+                                                .keys()
+                                                .take(32)
+                                                .cloned()
+                                                .collect();
+                                            let prepared: Vec<(Call, usize, String)> = job
+                                                .batch_queries
+                                                .into_iter()
+                                                .map(|(mut call, budget)| {
+                                                    if call.name == "repo_map"
+                                                        && call.arguments.get("focus").is_none()
+                                                    {
+                                                        call.arguments["focus"] =
+                                                            json!(default_focus);
+                                                    }
+                                                    let key =
+                                                        json!([call.name, call.arguments, budget])
+                                                            .to_string();
+                                                    (call, budget, key)
+                                                })
+                                                .collect();
+
+                                            let mut slots: Vec<Option<(Value, bool)>> =
+                                                vec![None; prepared.len()];
+                                            let mut misses: Vec<(usize, &Call, usize)> = Vec::new();
+                                            for (idx, (call, budget, key)) in
+                                                prepared.iter().enumerate()
+                                            {
+                                                if call.name != "index-status"
+                                                    && let Some(pos) = engine
+                                                        .results
+                                                        .iter()
+                                                        .position(|(entry, ..)| entry == key)
+                                                {
+                                                    let entry = engine
+                                                        .results
+                                                        .remove(pos)
+                                                        .expect("existing cache entry");
+                                                    let val = entry.1.clone();
+                                                    engine.results.push_back(entry);
+                                                    slots[idx] = Some((val, true));
+                                                } else {
+                                                    misses.push((idx, call, *budget));
                                                 }
                                             }
-                                            let path = (call.name == "read_file")
-                                                .then(|| {
-                                                    call.arguments["path"]
+
+                                            // Execute all cache-miss read-only queries concurrently on the rayon pool!
+                                            let computed: Vec<(usize, Result<Value>)> =
+                                                pool.install(|| {
+                                                    misses
+                                                        .par_iter()
+                                                        .map(|(idx, call, budget)| {
+                                                            (
+                                                                *idx,
+                                                                engine.request(
+                                                                    &call.name,
+                                                                    call.arguments.clone(),
+                                                                    *budget,
+                                                                ),
+                                                            )
+                                                        })
+                                                        .collect()
+                                                });
+                                            for (idx, res) in computed {
+                                                let val = res?;
+                                                slots[idx] = Some((val, false));
+                                            }
+
+                                            // Update LRU cache & read versions deterministically in exact original call order.
+                                            let proj_rev = engine.ws.revision();
+                                            let mut outputs = Vec::with_capacity(prepared.len());
+                                            for ((call, _, key), slot) in
+                                                prepared.into_iter().zip(slots)
+                                            {
+                                                let (val, hit) = slot.expect("slot filled");
+                                                if !hit && call.name != "index-status" {
+                                                    let file = if matches!(
+                                                        call.name.as_str(),
+                                                        "read_file" | "file_outline"
+                                                    ) {
+                                                        call.arguments["path"].as_str().and_then(
+                                                            |path| {
+                                                                Some((
+                                                                    path.to_owned(),
+                                                                    *engine
+                                                                        .ws
+                                                                        .cache
+                                                                        .paths
+                                                                        .get(path)?,
+                                                                ))
+                                                            },
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if engine.results.len() == 32 {
+                                                        engine.results.pop_front();
+                                                    }
+                                                    engine
+                                                        .results
+                                                        .push_back((key, val.clone(), file));
+                                                }
+                                                let mut revision = Revision {
+                                                    cache_hit: hit,
+                                                    project: proj_rev.clone(),
+                                                    files: BTreeMap::new(),
+                                                };
+                                                if call.name == "read_file"
+                                                    && let Some(path) = call.arguments["path"]
                                                         .as_str()
                                                         .map(str::to_owned)
-                                                })
-                                                .flatten();
-                                            let (result, hit) =
-                                                engine.cached_request(call, budget)?;
-                                            revision.cache_hit = hit;
-                                            if let Some(path) = path
-                                                && result["text"].as_str().is_some_and(|page| {
-                                                    !page.is_empty()
-                                                        || engine.ws.texts[&path].is_empty()
-                                                })
-                                            {
-                                                revision.files.insert(
-                                                    path.clone(),
-                                                    engine.ws.cache.paths[&path],
-                                                );
-                                                let version = format!(
-                                                    "{:x}",
-                                                    <sha2::Sha256 as sha2::Digest>::digest(
-                                                        &engine.ws.texts[&path]
-                                                    )
-                                                );
-                                                reads
-                                                    .lock()
-                                                    .map_err(|_| anyhow::anyhow!("读取版本不可用"))?
-                                                    .insert(path, version);
+                                                    && val["text"].as_str().is_some_and(|page| {
+                                                        !page.is_empty()
+                                                            || engine.ws.texts[&path].is_empty()
+                                                    })
+                                                {
+                                                    revision.files.insert(
+                                                        path.clone(),
+                                                        engine.ws.cache.paths[&path],
+                                                    );
+                                                    let version = format!(
+                                                        "{:x}",
+                                                        <sha2::Sha256 as sha2::Digest>::digest(
+                                                            &engine.ws.texts[&path]
+                                                        )
+                                                    );
+                                                    reads
+                                                        .lock()
+                                                        .map_err(|_| {
+                                                            anyhow::anyhow!("读取版本不可用")
+                                                        })?
+                                                        .insert(path, version);
+                                                }
+                                                outputs.push((val.to_string(), revision));
                                             }
-                                            result.to_string()
-                                        }
-                                        None => String::new(),
-                                    };
-                                    Ok((content, revision))
-                                });
-                                let _ = job.reply.send(result);
+                                            Ok(outputs)
+                                        });
+                                        let _ = reply.send(result);
+                                    }
+                                }
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(_) => {
@@ -852,6 +1052,43 @@ impl Worker {
     ) -> Result<(String, Revision)> {
         self.submit_batch(query, paths, None).await
     }
+    pub(super) async fn refresh_modified(
+        &self,
+        modified: &[String],
+    ) -> Result<(String, Revision)> {
+        ensure!(!self.cancel.load(Ordering::Acquire), "项目授权已撤销");
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job {
+                batch: None,
+                query: None,
+                batch_queries: Vec::new(),
+                paths: Vec::new(),
+                modified: modified.to_vec(),
+                reply: JobReply::Single(reply),
+            })
+            .map_err(|_| anyhow::anyhow!("索引繁忙或不可用"))?;
+        rx.await.context("本地索引不可用")?
+    }
+    pub(super) async fn submit_batch_parallel(
+        &self,
+        calls: Vec<(Call, usize)>,
+        batch: Option<Arc<()>>,
+    ) -> Result<Vec<(String, Revision)>> {
+        ensure!(!self.cancel.load(Ordering::Acquire), "项目授权已撤销");
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job {
+                batch,
+                query: None,
+                batch_queries: calls,
+                paths: Vec::new(),
+                modified: Vec::new(),
+                reply: JobReply::Many(reply),
+            })
+            .map_err(|_| anyhow::anyhow!("索引繁忙或不可用"))?;
+        rx.await.context("本地索引不可用")?
+    }
     pub(super) async fn submit_batch(
         &self,
         query: Option<(Call, usize)>,
@@ -864,8 +1101,10 @@ impl Worker {
             .try_send(Job {
                 batch,
                 query,
+                batch_queries: Vec::new(),
                 paths,
-                reply,
+                modified: Vec::new(),
+                reply: JobReply::Single(reply),
             })
             .map_err(|_| anyhow::anyhow!("索引繁忙或不可用"))?;
         rx.await.context("本地索引不可用")?

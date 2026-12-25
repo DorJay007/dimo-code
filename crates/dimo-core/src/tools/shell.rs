@@ -69,70 +69,185 @@ static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").unwrap()
 });
 
+fn detect_tool_family(command: &str) -> (&str, &str) {
+    let mut tokens = command
+        .split_whitespace()
+        .skip_while(|tok| tok.contains('=') && !tok.starts_with('-'));
+    let first = tokens
+        .next()
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
+        .unwrap_or_default();
+    let second = tokens.next().unwrap_or_default();
+    if matches!(first, "npx" | "pnpx" | "bunx") && !second.is_empty() {
+        let third = tokens.next().unwrap_or_default();
+        return (second, third);
+    }
+    if matches!(first, "python" | "python3") && second == "-m" {
+        let module = tokens.next().unwrap_or_default();
+        return (module, "");
+    }
+    (first, second)
+}
+
+fn is_critical_diagnostic(line: &str, trimmed: &str) -> bool {
+    // Always preserve compiler error codes, file:line:col pointers, failures, diffs, panics.
+    [
+        "error[E",
+        "error:",
+        "error TS",
+        "Error:",
+        "FAILED",
+        "--- FAIL:",
+        "FAIL\t",
+        "FAIL ",
+        "Traceback",
+        "panicked at",
+        "panic:",
+        "thread '",
+        "assertion",
+        "AssertionError",
+        "SyntaxError",
+        "TypeError",
+        "ValueError",
+        "npm ERR",
+        "failures:",
+        "test result: FAILED",
+        "=== FAILURES ===",
+        "=== ERRORS ===",
+        "=== short test summary info ===",
+        "Expected:",
+        "Received:",
+        "left:",
+        "right:",
+        "stack backtrace:",
+        " --> ",
+    ]
+    .iter()
+    .any(|marker| trimmed.contains(marker))
+        || trimmed.starts_with("E       ")
+        || trimmed.starts_with("● ")
+        || trimmed.starts_with("✕ ")
+        || trimmed.starts_with("× ")
+        || (trimmed.starts_with("___ ") && trimmed.ends_with(" ___"))
+        || line.starts_with("diff --git ")
+        || line.starts_with("@@ ")
+        || (trimmed.contains(".go:") && (trimmed.contains("cannot ") || trimmed.contains("undefined:") || trimmed.contains("expected ")))
+        || (trimmed.contains(".rs:") && (trimmed.contains("error") || trimmed.contains("warning")))
+}
+
 pub fn compress(command: &str, raw: &str) -> String {
     let clean = ANSI.replace_all(raw, "");
     let mut result = String::new();
     let mut previous = "";
-    let mut hidden = 0;
-    let mut words = command.split_whitespace();
-    let family = (
-        words.next().unwrap_or_default(),
-        words.next().unwrap_or_default(),
-    );
-    let mut in_error = false;
+    let mut hidden = 0usize;
+    let family = detect_tool_family(command);
+    let mut keep_context: usize = 0;
+    let mut in_failures_section = false;
+
     for line in clean.split(['\r', '\n']) {
         let text = line.trim();
         if text.is_empty() {
             continue;
         }
-        if [
-            "error",
-            "Error",
-            "FAILED",
-            "FAIL ",
-            "Traceback",
-            "panic",
-            "warning:",
-            "npm ERR",
-            "failures:",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker))
+        if matches!(
+            text,
+            "failures:" | "=== FAILURES ===" | "=== ERRORS ===" | "=== short test summary info ==="
+        ) || text.starts_with("failures:")
+            || text.starts_with("==== FAILURES ====")
+            || text.starts_with("==== ERRORS ====")
+            || text.starts_with("==== short test summary info ====")
         {
-            in_error = true;
+            in_failures_section = true;
+        } else if text.starts_with("test result:") || text.starts_with("running ") {
+            in_failures_section = false;
         }
-        let noise = match family {
-            ("cargo", "test" | "check" | "build") => {
+
+        let critical = is_critical_diagnostic(line, text)
+            || text.starts_with("warning:")
+            || text.starts_with("warning[");
+        if critical {
+            // Keep immediate diagnostic detail lines (source snippet, caret, note/help, stack frame)
+            // without permanently disabling noise filtering for the rest of the log!
+            keep_context = 6;
+        } else if in_failures_section {
+            keep_context = keep_context.max(1);
+        }
+
+        let is_pass_or_build_noise = match family {
+            ("cargo", "test" | "check" | "build" | "clippy") => {
                 [
                     "Compiling ",
                     "Checking ",
                     "Fresh ",
                     "Downloading ",
+                    "Downloaded ",
+                    "Updating ",
+                    "Locking ",
                     "Building [",
+                    "Blocking waiting for file lock",
+                    "Finished ",
+                    "Running unittests ",
+                    "Running tests/",
+                    "Doc-tests ",
                 ]
                 .iter()
                 .any(|prefix| text.starts_with(*prefix))
-                    || text.starts_with("test ") && text.ends_with(" ... ok")
+                    || (text.starts_with("test ") && (text.ends_with(" ... ok") || text.ends_with(" ... ignored")))
+            }
+            ("go", "test" | "vet" | "build") => {
+                text.starts_with("=== RUN")
+                    || text.starts_with("=== PAUSE")
+                    || text.starts_with("=== CONT")
+                    || text.starts_with("--- PASS:")
+                    || text.starts_with("ok  \t")
+                    || text.starts_with("ok\t")
+                    || text.starts_with("?   \t")
+                    || text == "PASS"
+            }
+            ("pytest" | "py_compile", _) => {
+                text.starts_with("platform ")
+                    || text.starts_with("rootdir:")
+                    || text.starts_with("configfile:")
+                    || text.starts_with("plugins:")
+                    || text.starts_with("cachedir:")
+                    || text.starts_with("collecting ")
+                    || (text.starts_with("collected ") && text.ends_with(" items"))
+                    || (text.starts_with("===") && text.contains("test session starts"))
+                    || text.contains(" PASSED")
+                    || text.ends_with(" PASSED")
+                    || (!text.is_empty()
+                        && text.bytes().all(|byte| b".sFx %[]0123456789".contains(&byte)))
+            }
+            ("jest" | "vitest" | "tsc" | "pnpm" | "npm" | "bun", _) => {
+                text.starts_with("Progress:")
+                    || text.starts_with("npm http ")
+                    || text.starts_with("npm timing ")
+                    || text.starts_with("PASS ")
+                    || text.starts_with("✓")
+                    || text.starts_with("✔")
+                    || text.starts_with("RUN  v")
             }
             ("git", "status") => text.starts_with("(use "),
             ("git", "diff") => text.starts_with("index ") || line.starts_with(' '),
             ("git", "log") => text.starts_with("Author: ") || text.starts_with("Date: "),
-            ("pnpm" | "npm", _) => {
-                text.starts_with("Progress:")
-                    || text.starts_with("npm http ")
-                    || text.starts_with("npm timing ")
-                    || text.starts_with("✓")
+            ("ls" | "rg", _) => {
+                text == previous || (text.starts_with("total ") && family.0 == "ls")
             }
-            ("pytest", _) => {
-                text.contains(" PASSED")
-                    || text.bytes().all(|byte| b". %[]0123456789".contains(&byte))
-            }
-            ("ls" | "rg", _) => text == previous || text.starts_with("total ") && family.0 == "ls",
             _ => false,
         };
-        if !in_error && (noise || text.ends_with('%') && text.contains("##")) {
+
+        // Pure progress/pass/compiling noise is always filtered unless inside an active failure block,
+        // and never filters critical diagnostic lines.
+        if !critical
+            && !in_failures_section
+            && (is_pass_or_build_noise || (text.ends_with('%') && text.contains("##")))
+        {
             hidden += 1;
             continue;
+        }
+
+        if keep_context > 0 && !critical {
+            keep_context -= 1;
         }
         previous = text;
         result.push_str(line);
@@ -311,6 +426,90 @@ async fn shell_lifecycle() -> Result<()> {
         "error: failure\n --> file.rs:4:5\n[1 lines omitted]"
     );
     Ok(())
+}
+
+#[test]
+fn rtk_compress_filters_noise_and_preserves_all_critical_diagnostics() {
+    // 1. Cargo test with early warning + 80 compiling/passing noise lines + E0631 + failed test + panic
+    let mut cargo_log = String::from("warning: unused variable `x`\n --> src/helper.rs:3:9\n");
+    for i in 0..40 {
+        cargo_log.push_str(&format!("   Compiling dep_{i} v0.1.0\n"));
+        cargo_log.push_str(&format!("test module::test_pass_{i} ... ok\n"));
+    }
+    cargo_log.push_str(
+        "error[E0631]: type mismatch in closure arguments\n --> src/lib.rs:42:9\n  |\n42 |     iter.map(f)\n   |          ^^^ expected signature\ntest module::test_broken ... FAILED\nfailures:\n---- module::test_broken stdout ----\nthread 'module::test_broken' panicked at src/lib.rs:88:5:\nassertion `left == right` failed\n  left: 1\n right: 2\ntest result: FAILED. 40 passed; 1 failed;\n",
+    );
+    let filtered_cargo = compress("cargo test", &cargo_log);
+    assert!(
+        filtered_cargo.len() * 3 < cargo_log.len(),
+        "expected >66% compression on cargo log: {} -> {}",
+        cargo_log.len(),
+        filtered_cargo.len()
+    );
+    for must_keep in [
+        "error[E0631]",
+        "src/lib.rs:42:9",
+        "test module::test_broken ... FAILED",
+        "panicked at src/lib.rs:88:5",
+        "left: 1",
+        "right: 2",
+    ] {
+        assert!(
+            filtered_cargo.contains(must_keep),
+            "cargo filter dropped `{must_keep}`:\n{filtered_cargo}"
+        );
+    }
+    assert!(!filtered_cargo.contains("Compiling dep_15"));
+    assert!(!filtered_cargo.contains("test_pass_15 ... ok"));
+
+    // 2. Go test with noisy RUN/PASS lines + real failure
+    let mut go_log = String::new();
+    for i in 0..30 {
+        go_log.push_str(&format!(
+            "=== RUN   TestPass{i}\n--- PASS: TestPass{i} (0.00s)\n"
+        ));
+    }
+    go_log.push_str(
+        "ok  \tpkg/passing\t0.012s\n--- FAIL: TestBroken (0.01s)\n    calc_test.go:19: expected 42, got 0\nFAIL\tpkg/calc\t0.020s\n",
+    );
+    let filtered_go = compress("go test ./...", &go_log);
+    assert!(filtered_go.len() * 4 < go_log.len());
+    assert!(filtered_go.contains("--- FAIL: TestBroken"));
+    assert!(filtered_go.contains("calc_test.go:19"));
+    assert!(filtered_go.contains("FAIL\tpkg/calc"));
+    assert!(!filtered_go.contains("--- PASS: TestPass10"));
+
+    // 3. Pytest with noisy PASSED lines + assertion diff
+    let mut py_log = String::from(
+        "=== test session starts ===\nplatform darwin -- Python 3.12\nrootdir: /tmp/app\ncollected 31 items\n",
+    );
+    for i in 0..30 {
+        py_log.push_str(&format!("tests/test_app.py::test_ok_{i} PASSED [ 90%]\n"));
+    }
+    py_log.push_str(
+        "tests/test_app.py::test_div FAILED [100%]\n=== FAILURES ===\n___ test_div ___\n    def test_div():\n>       assert div(4, 2) == 3\nE       assert 2 == 3\ntests/test_app.py:44: AssertionError\n",
+    );
+    let filtered_py = compress("pytest -v", &py_log);
+    assert!(filtered_py.len() * 3 < py_log.len());
+    assert!(filtered_py.contains("test_div FAILED"));
+    assert!(filtered_py.contains("E       assert 2 == 3"));
+    assert!(filtered_py.contains("tests/test_app.py:44"));
+    assert!(!filtered_py.contains("test_ok_12 PASSED"));
+
+    // 4. Vitest/Jest & tsc
+    let mut js_log = String::from("RUN  v2.0.0\n");
+    for i in 0..25 {
+        js_log.push_str(&format!("PASS src/mod_{i}.test.ts\n✓ handles case {i}\n"));
+    }
+    js_log.push_str(
+        "FAIL src/core.test.ts\n● parses config\nExpected: 10\nReceived: 20\nsrc/core.ts:12:4: error TS2322: Type 'string' is not assignable to type 'number'.\n",
+    );
+    let filtered_js = compress("npx vitest run", &js_log);
+    assert!(filtered_js.len() * 3 < js_log.len());
+    assert!(filtered_js.contains("FAIL src/core.test.ts"));
+    assert!(filtered_js.contains("Expected: 10"));
+    assert!(filtered_js.contains("error TS2322"));
+    assert!(!filtered_js.contains("PASS src/mod_5"));
 }
 impl Drop for Session {
     fn drop(&mut self) {

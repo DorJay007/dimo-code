@@ -110,7 +110,11 @@ pub(super) fn map_with_counter(
         scores = next;
     }
     let mut order: Vec<_> = (0..files.len()).collect();
-    order.sort_by(|left, right| scores[*right].total_cmp(&scores[*left]));
+    order.sort_by(|left, right| {
+        scores[*right]
+            .total_cmp(&scores[*left])
+            .then_with(|| files[*left].0.cmp(files[*right].0))
+    });
     let mut lines = String::new();
     let mut stops = vec![0];
     'files: for index in order {

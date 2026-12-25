@@ -14,6 +14,7 @@ mod inspect;
 pub mod post_edit;
 mod retrieval;
 mod scheduler;
+pub use scheduler::{ToolBatchKind, classify_tool_call, partition_tool_batch};
 pub mod shell;
 
 pub const EDIT_ARGUMENT_BYTES: usize = 128 * 1024;
@@ -242,12 +243,58 @@ impl Policy {
         false
     }
 
+    pub(crate) fn current_file_version(&self, path: &str) -> Option<String> {
+        if let Some(version) = self.versions.get(path) {
+            return Some(version.clone());
+        }
+        if let Some(worker) = self.project.as_ref()
+            && let Ok(versions) = worker.versions.lock()
+            && let Some(version) = versions.get(path)
+        {
+            return Some(version.clone());
+        }
+        None
+    }
+
+    pub(crate) fn latest_project_revision(&self) -> Option<String> {
+        self.turn_project_revisions
+            .lock()
+            .ok()
+            .and_then(|guard| guard.expected_live.clone())
+    }
+
+    pub(crate) fn workspace_revision_fingerprint(&self) -> String {
+        if let Some(rev) = self.latest_project_revision() {
+            return rev;
+        }
+        let mut digest = Sha256::new();
+        for (path, version) in self.versions.iter() {
+            digest.update(path);
+            digest.update([0]);
+            digest.update(version);
+        }
+        if let Some(worker) = self.project.as_ref()
+            && let Ok(versions) = worker.versions.lock()
+        {
+            for (path, version) in versions.iter() {
+                digest.update(path);
+                digest.update([1]);
+                digest.update(version);
+            }
+        }
+        format!("{:x}", digest.finalize())
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) async fn record_self_edit_revisions(&self, messages: &[Value]) -> Result<()> {
+    pub(crate) async fn record_self_edit_revisions(
+        &self,
+        messages: &[Value],
+        modified_paths: &[String],
+    ) -> Result<()> {
         let Some(worker) = self.project.as_ref() else {
             return Ok(());
         };
-        let (_, revision) = worker.submit(None, Vec::new()).await?;
+        let (_, revision) = worker.refresh_modified(modified_paths).await?;
         if let Ok(mut guard) = self.turn_project_revisions.lock() {
             for message in messages {
                 if message["role"] == "tool"

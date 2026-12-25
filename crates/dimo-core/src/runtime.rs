@@ -26,6 +26,15 @@ pub enum ExtendedDiagnostic {
         exit_code: Option<i32>,
         timed_out: bool,
     },
+    LoopGuard {
+        step: u32,
+        call_id: String,
+        tool_name: String,
+        kind: &'static str,
+        estimated_tokens_saved: u64,
+        total_intercepted: u64,
+        total_tokens_saved: u64,
+    },
 }
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::Eventsource;
@@ -38,6 +47,7 @@ mod context;
 pub(crate) use cache::CacheSample;
 pub use cache::{CacheProbeRound, cache_probe};
 mod diagnostics;
+mod guard;
 mod memory;
 mod telemetry;
 mod transport;
@@ -289,6 +299,7 @@ async fn run_active(
         .collect();
     let mut bytes = 0;
     let mut budget = provider.calibrated_budget(&turn);
+    let mut loop_guard = guard::LoopGuard::default();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut staged = crate::transaction::Staging::default();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -352,6 +363,7 @@ async fn run_active(
                 .await;
             if let Some((index, record)) = checkpoint {
                 messages.get_mut(index).context("摘要位置无效")?["contextCheckpoint"] = record;
+                loop_guard.on_compaction(index + 1);
             }
             match result {
                 Err(error)
@@ -491,17 +503,23 @@ async fn run_active(
             match policy.review_proposal(proposal).await? {
                 crate::tools::ProposalDecision::Applied { receipt } => {
                     applied_edits += 1;
-                    if policy.project_edits() {
-                        policy.record_self_edit_revisions(&messages).await?;
-                    } else {
-                        policy.refresh_editable_snapshots()?;
-                    }
-                    let syntax_diagnostics =
-                        crate::tools::post_edit::check_syntax_batch(&modified_files);
                     let modified_paths: Vec<String> = modified_files
                         .iter()
                         .map(|(path, _)| path.clone())
                         .collect();
+                    if policy.project_edits() {
+                        policy
+                            .record_self_edit_revisions(&messages, &modified_paths)
+                            .await?;
+                    } else {
+                        policy.refresh_editable_snapshots()?;
+                        let _ = policy
+                            .record_self_edit_revisions(&messages, &modified_paths)
+                            .await;
+                    }
+                    loop_guard.on_files_modified(&modified_paths);
+                    let syntax_diagnostics =
+                        crate::tools::post_edit::check_syntax_batch(&modified_files);
                     let check_diagnostics =
                         crate::tools::post_edit::run_checks(&policy, &modified_paths).await;
                     let mut notice = "Changes applied atomically to disk. Re-read any modified file before editing it again. Continue remaining edits/verification or provide your final summary.".to_owned();
@@ -621,11 +639,42 @@ async fn run_active(
         let limit = budget.limit(stats.input_tokens_limit);
         let remaining = (limit.saturating_sub(stats.pinned + overhead) / 2)
             .min((limit / 3).max(calls.len() * 512));
-        let results = policy
-            .schedule_reads(&calls, remaining, turn.timeout, |call, done| {
-                emit(Event::Tool(call, done))
-            })
-            .await?;
+        let mut intercepted: Vec<Option<Value>> = Vec::with_capacity(calls.len());
+        let mut live_calls: Vec<Call> = Vec::new();
+        let mut live_indices: Vec<usize> = Vec::new();
+        for (idx, call) in calls.iter().enumerate() {
+            if let Some(msg) = loop_guard.intercept(step, &policy, call) {
+                emit(Event::Tool(call, false))?;
+                emit(Event::Tool(call, true))?;
+                intercepted.push(Some(msg));
+            } else {
+                intercepted.push(None);
+                live_calls.push(call.clone());
+                live_indices.push(idx);
+            }
+        }
+        let live_results = if live_calls.is_empty() {
+            Vec::new()
+        } else {
+            policy
+                .schedule_reads(&live_calls, remaining, turn.timeout, |call, done| {
+                    emit(Event::Tool(call, done))
+                })
+                .await?
+        };
+        let mut was_intercepted = vec![false; calls.len()];
+        let mut results: Vec<Value> = Vec::with_capacity(calls.len());
+        let mut live_iter = live_results.into_iter();
+        for (idx, slot) in intercepted.into_iter().enumerate() {
+            if let Some(msg) = slot {
+                was_intercepted[idx] = true;
+                results.push(msg);
+            } else {
+                results.push(live_iter.next().expect("live result matches call index"));
+            }
+        }
+        let base_message_index = messages.len();
+        loop_guard.observe(&policy, &calls, &results, base_message_index, &was_intercepted);
         for (call, result) in calls.iter().zip(&results) {
             emit(Event::ToolResult(
                 call,

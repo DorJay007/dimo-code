@@ -1,7 +1,7 @@
 use super::hash;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn schema() -> Value {
     json!({"name":"codebase_search","description":"Local BM25 search of authorized snapshots by keywords and code symbols, with Hashline snippets.","parameters":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":12},"path_prefix":{"type":"string"}},"required":["query"],"additionalProperties":false}})
@@ -81,7 +81,7 @@ pub(super) fn tokens(text: &str, mut emit: impl FnMut(String)) {
 struct Doc {
     len: usize,
     // Weighted frequency, first occurrence, first definition.
-    terms: HashMap<String, (usize, usize, Option<usize>)>,
+    terms: BTreeMap<String, (usize, usize, Option<usize>)>,
 }
 pub(super) struct Index(BTreeMap<String, Doc>);
 impl Index {
@@ -163,7 +163,7 @@ impl Index {
                 hits.push((score, path, line));
             }
         }
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         let mut out = String::new();
         for (score, path, line) in hits.into_iter().take(limit) {
             if !super::inspect::append(&mut out, &format!("### {path} (score={score:.2})")) {
