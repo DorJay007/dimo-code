@@ -3206,3 +3206,277 @@ async fn persistent_transport_and_gateway_failures_exhaust_retries_cleanly() {
         assert_eq!(server.join().unwrap().len(), 3);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_project_and_shell_session_recovers_smoothly_and_keeps_allow_read_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("src_a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+    std::fs::write(root.path().join("src_b.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+
+    let make_full_policy = || {
+        let mut p = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+        p.configure_retrieval(true, true, home.path()).unwrap();
+        p.enable_project_files().unwrap();
+        p.enable_history_slices(4).unwrap();
+        p.require_approval(|_, tx| {
+            let _ = tx.send(true);
+            Ok(())
+        });
+        p.enable_shell().unwrap();
+        assert!(p.project_edits());
+        p
+    };
+
+    // Turn 1: run real project read_file + run_shell to produce authentic disk-session history.
+    let call_frame = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]}})
+        )
+    };
+    let (addr1, server1) = spawn_raw_transport_server(vec![
+        MockTransportAction::HttpStatus(
+            200,
+            call_frame("c-read", "read_file", json!({"path": "src_a.rs"})),
+        ),
+        MockTransportAction::HttpStatus(
+            200,
+            call_frame("c-sh", "run_shell", json!({"command": "echo hi"})),
+        ),
+        MockTransportAction::HttpStatus(200, COMPLETE.to_owned()),
+    ]);
+    let provider1: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr1}")
+    }))
+    .unwrap();
+    let policy1 = make_full_policy();
+    let seed = vec![json!({"role": "user", "content": "inspect project"})];
+    let turn1 = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &policy1,
+        max_turns: 6,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &seed,
+        timeout: Duration::from_secs(10),
+    };
+    let mut history = runtime::run(&provider1, turn1, |_| Ok(())).await.unwrap();
+    let _ = server1.join().unwrap();
+
+    // Verify new run_shell produces a deterministic (non-UUID) workspace scope.
+    let shell_msg = history
+        .iter()
+        .find(|m| m["role"] == "tool" && m["toolName"] == "run_shell")
+        .expect("shell tool message");
+    let shell_scope_str = shell_msg["snapshotScope"]["shell"]
+        .as_str()
+        .expect("deterministic shell scope");
+    assert_eq!(shell_scope_str.len(), 64);
+
+    // Case 1: Resume with a brand-new Policy (simulating disk session restore or TUI turn 2)
+    // WITHOUT modifying workspace files -> succeeds AND preserves original tool output verbatim
+    // (Append-Only cache prefix intact).
+    let mut unchanged_history = history.clone();
+    // Simulate legacy v2.0.0/v2.0.1 ephemeral UUID v4 in shell snapshotScope (exact real bug).
+    for m in &mut unchanged_history {
+        if m["role"] == "tool" && m["toolName"] == "run_shell" {
+            m["snapshotScope"] = json!({"shell": "ade040dd-7cb0-48ce-87e6-234091e5c123"});
+        }
+    }
+    unchanged_history.push(json!({"role": "user", "content": "让你优化，你会怎么优化"}));
+    let (addr2, server2) =
+        spawn_raw_transport_server(vec![MockTransportAction::HttpStatus(200, COMPLETE.to_owned())]);
+    let provider2: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr2}")
+    }))
+    .unwrap();
+    let policy2 = make_full_policy();
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &policy2,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &unchanged_history,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider2, turn2, |_| Ok(())).await.unwrap();
+    let reqs2 = server2.join().unwrap();
+    assert_eq!(reqs2.len(), 1);
+    let wire2 = String::from_utf8_lossy(&reqs2[0]);
+    assert!(wire2.contains("pub fn alpha()"), "unchanged read_file must stay intact for cache prefix");
+    assert!(!wire2.contains("Workspace changed"), "unchanged workspace must not rewrite history");
+
+    // Case 2: Legacy/missing snapshotScope + legacy localProject id + legacy history_slice UUID
+    // + cross-session file modification on disk -> still resumes smoothly in full workspace mode.
+    std::fs::write(root.path().join("src_a.rs"), "pub fn alpha() -> i32 { 42 }\n").unwrap();
+    let mut legacy_history = history.clone();
+    for m in &mut legacy_history {
+        if m["role"] == "tool" && m["toolName"] == "read_file" {
+            m["snapshotScope"] = json!({"localProject": "legacy-v1-project-id"});
+        }
+        if m["role"] == "tool" && m["toolName"] == "run_shell" {
+            m["snapshotScope"] = Value::Null;
+        }
+    }
+    legacy_history.push(json!({
+        "role": "assistant",
+        "content": "",
+        "toolCalls": [
+            {"id": "c-legacy-hist", "name": "history_slice", "arguments": {"handle": "h1", "start_line": 1, "line_count": 5}},
+            {"id": "c-legacy-read", "name": "read", "arguments": {"path": "src_b.rs"}}
+        ]
+    }));
+    legacy_history.push(json!({
+        "role": "tool",
+        "toolCallId": "c-legacy-hist",
+        "toolName": "history_slice",
+        "content": "older slice",
+        "isError": false,
+        "snapshotScope": {"history": "11111111-2222-4333-8444-555555555555", "localProject": "legacy-v1-project-id"}
+    }));
+    legacy_history.push(json!({
+        "role": "tool",
+        "toolCallId": "c-legacy-read",
+        "toolName": "read",
+        "content": "1#xx| pub fn beta() -> i32 { 2 }\n",
+        "isError": false,
+        "snapshotScope": {"path": "src_b.rs", "version": "old-content-hash"}
+    }));
+    legacy_history.push(json!({"role": "user", "content": "continue after edit"}));
+
+    let (addr3, server3) =
+        spawn_raw_transport_server(vec![MockTransportAction::HttpStatus(200, COMPLETE.to_owned())]);
+    let provider3: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr3}")
+    }))
+    .unwrap();
+    let policy3 = make_full_policy();
+    let turn3 = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &policy3,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &legacy_history,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider3, turn3, |_| Ok(())).await.unwrap();
+    assert_eq!(server3.join().unwrap().len(), 1);
+
+    // Case 3: Cross-workspace deterministic shell scope (non-UUID SHA-256 of another repo)
+    // MUST still fail closed with stage="authorization", code="toolScopeMismatch".
+    let mut cross_ws_history = history.clone();
+    for m in &mut cross_ws_history {
+        if m["role"] == "tool" && m["toolName"] == "run_shell" {
+            m["snapshotScope"] = json!({"shell": "0".repeat(64)});
+        }
+    }
+    cross_ws_history.push(json!({"role": "user", "content": "cross workspace"}));
+    let policy_cross = make_full_policy();
+    let turn_cross = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &policy_cross,
+        max_turns: 2,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &cross_ws_history,
+        timeout: Duration::from_secs(5),
+    };
+    let err_cross = runtime::run(&provider3, turn_cross, |_| Ok(())).await.unwrap_err();
+    let req_cross = err_cross.downcast_ref::<RequestError>().unwrap();
+    assert_eq!(req_cross.stage, "authorization");
+    assert_eq!(req_cross.code, "toolScopeMismatch");
+
+    // Case 4: Strict --allow-read mode MUST remain fail-closed when the allowed file set is
+    // narrowed or file content changed, and classify as authorization:toolScopeMismatch.
+    let narrow_policy = Policy::capture(Mode::Agent, root.path(), &["src_a.rs".into()]).unwrap();
+    let restricted_history = vec![
+        json!({"role": "user", "content": "read both"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{"id": "r1", "name": "read", "arguments": {"path": "src_b.rs"}}]
+        }),
+        json!({
+            "role": "tool",
+            "toolCallId": "r1",
+            "toolName": "read",
+            "content": "1#xx| pub fn beta() -> i32 { 2 }\n",
+            "isError": false,
+            "snapshotScope": {"path": "src_b.rs", "version": "old-hash"}
+        }),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let turn_narrow = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &narrow_policy,
+        max_turns: 2,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &restricted_history,
+        timeout: Duration::from_secs(5),
+    };
+    let err_narrow = runtime::run(&provider3, turn_narrow, |_| Ok(())).await.unwrap_err();
+    let req_narrow = err_narrow.downcast_ref::<RequestError>().unwrap();
+    assert_eq!(req_narrow.stage, "authorization");
+    assert_eq!(req_narrow.code, "toolScopeMismatch");
+
+    // Also test same path with stale content version in strict --allow-read mode -> fail-closed!
+    let stale_version_history = vec![
+        json!({"role": "user", "content": "read a"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [{"id": "r2", "name": "read", "arguments": {"path": "src_a.rs"}}]
+        }),
+        json!({
+            "role": "tool",
+            "toolCallId": "r2",
+            "toolName": "read",
+            "content": "1#xx| pub fn alpha() -> i32 { 1 }\n",
+            "isError": false,
+            "snapshotScope": {"path": "src_a.rs", "version": "stale-version-hash"}
+        }),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let turn_stale = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &narrow_policy,
+        max_turns: 2,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &stale_version_history,
+        timeout: Duration::from_secs(5),
+    };
+    let err_stale = runtime::run(&provider3, turn_stale, |_| Ok(())).await.unwrap_err();
+    let req_stale = err_stale.downcast_ref::<RequestError>().unwrap();
+    assert_eq!(req_stale.stage, "authorization");
+    assert_eq!(req_stale.code, "toolScopeMismatch");
+
+    // Ensure history variable is used cleanly (suppress unused_mut if unchanged).
+    history.clear();
+}

@@ -1519,7 +1519,7 @@ impl Provider {
             let mut wire = vec![];
             for c in calls {
                 ensure!(history_ids.insert(c.id.clone()), "历史工具调用 ID 重复");
-                let scope = t.policy.scope(&c)?;
+                let scope = t.policy.history_scope(&c)?;
                 let args = c.arguments.to_string();
                 wire.push(if self.protocol == Anthropic {
                     json!({"type":"tool_use","id":c.id,"name":c.name,"input":c.arguments})
@@ -1846,9 +1846,12 @@ impl TextProvider for Provider {
             ..t
         };
         let build = Attempt::new(0);
-        let (mut request, mut stats, mut prefix_parts) = self
-            .request_with_prefix(&t)
-            .map_err(|error| build.failure("build", "requestInvalid", error.to_string(), false))?;
+        let (mut request, mut stats, mut prefix_parts) =
+            self.request_with_prefix(&t).map_err(|error| {
+                let message = error.to_string();
+                let (stage, code) = classify_build_error(&message);
+                build.failure(stage, code, message, false)
+            })?;
         let mut active_messages_override: Option<Vec<Value>> = None;
         let mut intentional_reset = false;
         if let Some(plan) = memory::plan(&t, stats) {
@@ -1958,6 +1961,28 @@ impl TextProvider for Provider {
             }
             other => other,
         }
+    }
+}
+
+fn classify_build_error(message: &str) -> (&'static str, &'static str) {
+    if message.contains("DIMO_CODE_API_KEY") || message.contains("配置供应商") {
+        ("build", "missing_credentials")
+    } else if message.contains("超出上下文") || message.contains("过长的上下文") {
+        ("build", "context_length_exceeded")
+    } else if message.contains("历史工具需重新授权")
+        || message.contains("工具历史需重新授权")
+        || message.contains("未授权的工具")
+        || message.contains("文件未授权")
+        || message.contains("项目未授权")
+        || message.contains("本次授权已撤销")
+        || message.contains("未开启 Shell 会话")
+        || message.contains("未开启历史切片")
+        || message.contains("只允许工作区相对路径")
+        || message.contains("工具权限")
+    {
+        ("authorization", "toolScopeMismatch")
+    } else {
+        ("build", "requestInvalid")
     }
 }
 
