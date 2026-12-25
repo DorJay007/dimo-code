@@ -395,8 +395,9 @@ impl Policy {
         );
         let root = self.root.canonicalize()?;
         ensure!(root.parent().is_some() && root.is_dir(), "invalid root");
+        let id = super::engine::store::identity(&root);
         self.shell = Some(Arc::new(Session {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             root,
             dir: Arc::new(tempfile::tempdir()?),
             jobs: Default::default(),
