@@ -80,6 +80,7 @@ impl Provider {
 pub struct Config {
     pub aux_model: Option<String>,
     pub subagent_model: Option<String>,
+    pub mcp_servers: BTreeMap<String, crate::mcp::McpServerConfig>,
     pub providers: Vec<Provider>,
     pub default_provider_id: String,
     pub default_model: String,

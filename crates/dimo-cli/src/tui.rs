@@ -1385,7 +1385,53 @@ impl App {
                         clean(&request.chars().take(120).collect::<String>())
                     ));
                 }
+                if let Ok(store) = dimo_core::memory_store::MemoryStore::open(chat.cwd, chat.home, true)
+                    && let Ok(entries) = store.list()
+                {
+                    if entries.is_empty() {
+                        lines.push("项目长期记忆：暂无条目".to_owned());
+                    } else {
+                        lines.push(format!(
+                            "项目长期记忆（{} 条，{}）：",
+                            entries.len(),
+                            store.path().display()
+                        ));
+                        for entry in entries.iter().rev().take(8).rev() {
+                            let tag_part = if entry.tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", entry.tags.join(","))
+                            };
+                            lines.push(format!(
+                                "  #{} [{}]{} {}",
+                                entry.id,
+                                entry.date,
+                                tag_part,
+                                clean(&entry.content)
+                            ));
+                        }
+                    }
+                }
                 lines.join("\n")
+            }
+            "/skills" | "/技能" => {
+                let registry = dimo_core::skills::SkillRegistry::discover(chat.cwd, chat.home);
+                let items = registry.list();
+                if items.is_empty() {
+                    "未发现 SKILL.md（可在 .dimo/skills/<name>/SKILL.md 或 ~/.dimo-code/skills/<name>/SKILL.md 添加）".to_owned()
+                } else {
+                    let mut lines = vec![format!("已发现 {} 个可用技能（按需 load_skill 渐进加载）：", items.len())];
+                    for s in items {
+                        lines.push(format!(
+                            "  [{}] {} — {} ({})",
+                            s.scope,
+                            s.name,
+                            clean(&s.description),
+                            s.path.display()
+                        ));
+                    }
+                    lines.join("\n")
+                }
             }
             "/new" | "/clear" => {
                 *history = History::default();
@@ -2342,9 +2388,19 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
         app.last_failed_prompt = None;
         app.last_request_error = None;
         app.last_turn_failed = None;
+        let mut encoded_images = Vec::new();
+        for att in std::mem::take(&mut app.pending_attachments) {
+            match dimo_core::attachments::load_image(&att.path) {
+                Ok(img) => encoded_images.push(img),
+                Err(err) => app.notify(format!("⚠ 图片附件跳过：{} ({err})", att.display)),
+            }
+        }
         history
             .messages
-            .push(json!({"role":"user","content":question}));
+            .push(dimo_core::attachments::user_message_with_images(
+                &question,
+                &encoded_images,
+            ));
         let result = app.generate(&mut terminal, chat, &history.messages).await;
         let elapsed = turn_started.elapsed();
         history.messages.pop();

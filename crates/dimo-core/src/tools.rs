@@ -10,6 +10,7 @@ mod archive;
 mod context;
 mod egress;
 pub mod engine;
+pub mod git;
 mod inspect;
 pub mod post_edit;
 mod retrieval;
@@ -133,6 +134,11 @@ pub struct Policy {
     workflow: Option<Arc<std::sync::Mutex<crate::runtime::WorkflowSnapshot>>>,
     verify_config: Option<Arc<crate::runtime::VerifyConfig>>,
     diagnostics: Option<crate::runtime::ExtendedObserver>,
+    mcp: Option<Arc<crate::mcp::McpRegistry>>,
+    memory_store: Option<Arc<crate::memory_store::MemoryStore>>,
+    skills: Option<Arc<crate::skills::SkillRegistry>>,
+    git_read_enabled: bool,
+    git_write_enabled: bool,
     cache_session_id: Arc<str>,
     pub(crate) turn_project_revisions: Arc<std::sync::Mutex<TurnProjectRevisions>>,
     pub(crate) cache_sample: Arc<std::sync::Mutex<Option<crate::runtime::CacheSample>>>,
@@ -294,6 +300,11 @@ impl Policy {
             workflow: None,
             verify_config: None,
             diagnostics: None,
+            mcp: self.mcp.clone(),
+            memory_store: self.memory_store.clone(),
+            skills: self.skills.clone(),
+            git_read_enabled: self.git_read_enabled,
+            git_write_enabled: false,
             cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
             turn_project_revisions: self.turn_project_revisions.clone(),
             cache_sample: Default::default(),
@@ -346,6 +357,55 @@ impl Policy {
             && self.ensure_active().is_ok()
     }
 
+    pub fn enable_mcp(&mut self, registry: Arc<crate::mcp::McpRegistry>) {
+        if !registry.is_empty() {
+            self.mcp = Some(registry);
+        }
+    }
+
+    pub(crate) fn mcp_registry(&self) -> Option<&Arc<crate::mcp::McpRegistry>> {
+        self.mcp.as_ref()
+    }
+
+    pub(crate) fn mcp_write_allowed(&self) -> bool {
+        matches!(self.mode, Mode::Agent) && self.subagent_depth == 0
+    }
+
+    pub fn enable_memory_store(&mut self, store: Arc<crate::memory_store::MemoryStore>) {
+        self.memory_store = Some(store);
+    }
+
+    pub(crate) fn memory_store(&self) -> Option<&Arc<crate::memory_store::MemoryStore>> {
+        self.memory_store.as_ref()
+    }
+
+    pub(crate) fn memory_write_allowed(&self) -> bool {
+        matches!(self.mode, Mode::Agent) && self.subagent_depth == 0
+    }
+
+    pub fn enable_skills(&mut self, registry: Arc<crate::skills::SkillRegistry>) {
+        if !registry.is_empty() {
+            self.skills = Some(registry);
+        }
+    }
+
+    pub(crate) fn skill_registry(&self) -> Option<&Arc<crate::skills::SkillRegistry>> {
+        self.skills.as_ref()
+    }
+
+    pub fn enable_git_tools(&mut self, allow_write: bool) {
+        self.git_read_enabled = true;
+        self.git_write_enabled = allow_write && matches!(self.mode, Mode::Agent) && self.subagent_depth == 0;
+    }
+
+    pub(crate) fn git_read_enabled(&self) -> bool {
+        self.git_read_enabled
+    }
+
+    pub(crate) fn git_write_allowed(&self) -> bool {
+        self.git_write_enabled && matches!(self.mode, Mode::Agent) && self.subagent_depth == 0
+    }
+
     pub fn capture(mode: Mode, root: &Path, paths: &[String]) -> Result<Self> {
         ensure!(paths.len() <= 16, "最多授权 16 个文件");
         let mut files = BTreeMap::new();
@@ -391,6 +451,11 @@ impl Policy {
             workflow: None,
             verify_config: None,
             diagnostics: None,
+            mcp: None,
+            memory_store: None,
+            skills: None,
+            git_read_enabled: false,
+            git_write_enabled: false,
             cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
             turn_project_revisions: Default::default(),
             cache_sample: Default::default(),
@@ -677,6 +742,13 @@ impl Policy {
             || self.project.is_some()
             || self.shell.is_some()
             || self.archive.is_some()
+            || self.git_read_enabled
+            || self.memory_store.is_some()
+            || self.skills.as_ref().is_some_and(|s| !s.is_empty())
+            || self
+                .mcp
+                .as_ref()
+                .is_some_and(|m| !m.schemas(self.mcp_write_allowed()).is_empty())
     }
     pub(crate) fn diagnose(&self, event: crate::runtime::ExtendedDiagnostic) {
         if let Some(observer) = &self.diagnostics {
@@ -725,6 +797,24 @@ impl Policy {
             .filter(|f| self.access(f["name"].as_str().unwrap_or_default()).is_some())
             .chain(self.subagents_enabled().then(crate::runtime::subagent_schema))
             .chain(self.workflow_enabled().then(crate::runtime::plan_schema))
+            .chain(if self.git_read_enabled {
+                git::read_schemas()
+            } else {
+                Vec::new()
+            })
+            .chain(self.git_write_allowed().then(git::write_schema))
+            .chain(if self.memory_store.is_some() {
+                crate::memory_store::schemas(self.memory_write_allowed())
+            } else {
+                Vec::new()
+            })
+            .chain(self.skills.as_ref().and_then(|s| s.schema()))
+            .chain(
+                self.mcp
+                    .as_ref()
+                    .map(|m| m.schemas(self.mcp_write_allowed()))
+                    .unwrap_or_default(),
+            )
             .chain(["create_file","delete_file","rename_file"].into_iter().filter(|name|self.project_edits() && self.edit_enabled(name)).map(|name|{
                 let mut properties=json!({"path":{"type":"string"}});
                 if name!="delete_file" {properties[if name=="create_file"{"content"}else{"to"}]=json!({"type":"string"});}
@@ -786,6 +876,54 @@ impl Policy {
             ensure!(self.workflow_enabled(), "未授权的工具");
             crate::runtime::validate_plan_call(call)?;
             return Ok(json!({"workflow": true}));
+        }
+        if git::is_git_tool(&call.name) {
+            self.ensure_active()?;
+            if git::is_git_write_tool(&call.name) {
+                ensure!(self.git_write_allowed(), "未授权的工具");
+            } else {
+                ensure!(self.git_read_enabled(), "未授权的工具");
+            }
+            git::validate(call)?;
+            return Ok(json!({"git": true}));
+        }
+        if matches!(
+            call.name.as_str(),
+            crate::memory_store::MEMORY_SEARCH_TOOL
+                | crate::memory_store::MEMORY_SAVE_TOOL
+                | crate::memory_store::MEMORY_FORGET_TOOL
+        ) {
+            self.ensure_active()?;
+            ensure!(self.memory_store.is_some(), "未授权的工具");
+            if call.name != crate::memory_store::MEMORY_SEARCH_TOOL {
+                ensure!(self.memory_write_allowed(), "未授权的工具");
+            }
+            ensure!(call.arguments.is_object(), "工具请求无效");
+            return Ok(json!({"memory": true}));
+        }
+        if call.name == crate::skills::LOAD_SKILL_TOOL {
+            self.ensure_active()?;
+            ensure!(
+                self.skills.as_ref().is_some_and(|s| !s.is_empty()),
+                "未授权的工具"
+            );
+            ensure!(call.arguments["name"].is_string(), "工具请求无效");
+            return Ok(json!({"skill": true}));
+        }
+        if crate::mcp::is_valid_mcp_tool_name(&call.name) {
+            self.ensure_active()?;
+            ensure!(
+                self.mcp
+                    .as_ref()
+                    .is_some_and(|m| m.has_tool(&call.name, self.mcp_write_allowed())),
+                "未授权的工具"
+            );
+            ensure!(
+                call.arguments.is_object()
+                    && call.arguments.to_string().len() <= READ_ARGUMENT_BYTES,
+                "工具请求无效"
+            );
+            return Ok(json!({"mcp": call.name}));
         }
         self.prepare(call).map(|(scope, _)| scope)
     }
@@ -981,7 +1119,13 @@ impl Call {
                         | "rename_file"
                         | "delegate_explore"
                         | "update_plan"
-                ) || REGISTRY.iter().any(|(n, _)| *n == name)),
+                        | "memory_search"
+                        | "memory_save"
+                        | "memory_forget"
+                        | "load_skill"
+                ) || git::is_git_tool(name)
+                    || crate::mcp::is_valid_mcp_tool_name(name)
+                    || REGISTRY.iter().any(|(n, _)| *n == name)),
             "工具请求无效或未开放"
         );
         let limit = if matches!(name, "propose_edits" | "create_file") {

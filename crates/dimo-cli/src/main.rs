@@ -85,6 +85,16 @@ struct Args {
 enum Command {
     /// 原生无头非交互模式：跳过 TUI/PTY 直接执行任务（支持 --json 与 --ephemeral）
     Exec(exec::ExecArgs),
+    /// 管理与检查纯 Rust stdio MCP 服务器（list / check）
+    Mcp {
+        #[arg(default_value = "list", value_parser = ["list", "check"])]
+        action: String,
+    },
+    /// 查看已发现的项目与用户级 SKILL.md 技能目录
+    Skills {
+        #[arg(default_value = "list", value_parser = ["list"])]
+        action: String,
+    },
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[command(about = "离线文件事务：预览编辑计划，按摘要批准，撤销或恢复")]
     Txn {
@@ -216,6 +226,35 @@ impl Chat<'_> {
         if args.workspace_context {
             policy.enable_workspace_context();
         }
+        if !args.no_mcp {
+            let mcp_cfgs = dimo_core::mcp::load_mcp_configs(self.cwd, &self.cfg.mcp_servers);
+            if !mcp_cfgs.is_empty() {
+                let registry = std::sync::Arc::new(dimo_core::mcp::McpRegistry::connect(
+                    &mcp_cfgs, self.cwd,
+                ));
+                policy.enable_mcp(registry);
+            }
+        }
+        let skills = dimo_core::skills::SkillRegistry::discover(self.cwd, self.home);
+        let skills_catalog = skills.catalog_index();
+        if !skills.is_empty() {
+            policy.enable_skills(std::sync::Arc::new(skills));
+        }
+        let mut memory_snapshot = String::new();
+        if (args.allow_project_context
+            || args.workspace_context
+            || self.cwd.join(".dimo").join("memory.md").exists())
+            && let Ok(mem_store) =
+                dimo_core::memory_store::MemoryStore::open(self.cwd, self.home, args.no_session)
+        {
+            memory_snapshot = mem_store.startup_snapshot().to_owned();
+            policy.enable_memory_store(std::sync::Arc::new(mem_store));
+        }
+        if self.cwd.join(".git").exists()
+            && (args.allow_project_context || args.workspace_context)
+        {
+            policy.enable_git_tools(false);
+        }
         let mut system = format!(
             "{}\n{} {}",
             args.system
@@ -233,6 +272,14 @@ impl Chat<'_> {
         }
         if !self.editable().is_empty() {
             system.push_str("\nWhen asked to edit, inspect the source first, then call propose_edits alone (without mixing read tools in the same batch). Only propose changes to listed editable paths. Once approved/applied you will receive the result and can continue remaining edits or summarize.");
+        }
+        if !skills_catalog.is_empty() {
+            system.push('\n');
+            system.push_str(skills_catalog.trim_end());
+        }
+        if !memory_snapshot.is_empty() {
+            system.push('\n');
+            system.push_str(memory_snapshot.trim_end());
         }
         Ok((policy, system))
     }
@@ -314,6 +361,12 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
     let store = Store::new(&home, cwd.clone())?;
     let mut out = io::stdout();
     match &a.command {
+        Some(Command::Skills { .. }) => {
+            let registry = dimo_core::skills::SkillRegistry::discover(&cwd, &home);
+            let items: Vec<_> = registry.list();
+            writeln!(out, "{}", serde_json::to_string_pretty(&items)?)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some(Command::Config { action }) if action == "path" => {
             writeln!(out, "{}", path.display())?;
             return Ok(ExitCode::SUCCESS);
@@ -336,6 +389,36 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
         _ => {}
     }
     let cfg = Config::load(&path)?;
+    if let Some(Command::Mcp { action }) = &a.command {
+        let configs = dimo_core::mcp::load_mcp_configs(&cwd, &cfg.mcp_servers);
+        if action == "list" {
+            let rows: Vec<Value> = configs
+                .iter()
+                .map(|(name, c)| {
+                    json!({
+                        "name": name,
+                        "command": c.command,
+                        "args": c.args,
+                        "readOnly": c.read_only,
+                        "disabled": c.disabled,
+                        "allowedTools": c.allowed_tools,
+                        "timeoutMs": c.timeout_ms,
+                    })
+                })
+                .collect();
+            writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let registry = dimo_core::mcp::McpRegistry::connect(&configs, &cwd);
+        let statuses = registry.statuses();
+        let all_ok = statuses.iter().all(|s| s.disabled || s.connected);
+        writeln!(out, "{}", serde_json::to_string_pretty(&statuses)?)?;
+        return Ok(if all_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     if let Some(Command::Exec(exec_args)) = a.command {
         return exec::run_exec(exec_args, a.provider, &cfg, &cwd, &home, &store);
     }

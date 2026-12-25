@@ -17,9 +17,12 @@ pub enum ToolBatchKind {
 }
 
 pub fn classify_tool_call(name: &str) -> ToolBatchKind {
+    if name.starts_with("mcp__") {
+        return ToolBatchKind::SideEffect;
+    }
     match name {
         "propose_edits" | "create_file" | "delete_file" | "rename_file" | "run_shell"
-        | "shell_kill" => ToolBatchKind::SideEffect,
+        | "shell_kill" | "git_commit" | "memory_save" | "memory_forget" => ToolBatchKind::SideEffect,
         _ => ToolBatchKind::ReadOnly,
     }
 }

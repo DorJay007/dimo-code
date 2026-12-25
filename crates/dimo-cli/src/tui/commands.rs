@@ -92,7 +92,14 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         primary: "/记忆",
         aliases: &["/memory"],
         usage: "/记忆",
-        description: "查看当前会话的本地检查点摘要",
+        description: "查看当前会话检查点与项目长期记忆",
+        takes_arg: false,
+    },
+    SlashCommand {
+        primary: "/skills",
+        aliases: &["/技能"],
+        usage: "/skills",
+        description: "查看已发现的项目与用户级 SKILL.md 技能目录",
         takes_arg: false,
     },
     SlashCommand {

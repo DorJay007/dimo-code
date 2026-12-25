@@ -908,9 +908,16 @@ fn execute_inner(
     let workspace = digest(root.as_os_str().as_encoded_bytes());
     let fresh = matches!(action, "preview" | "apply");
     let recovery = action == "recover";
+    struct LockGuard(File);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
     let dir = directory(&root, home, &workspace)?;
     let lock = File::open(&dir)?;
     lock.try_lock().context("工作区已有事务执行中")?;
+    let _lock_guard = LockGuard(lock);
     let history = history::History::scan(&dir, &workspace)?;
     if action == "list" {
         ensure!(approval.is_none() && input.is_none(), "list 无需参数");
