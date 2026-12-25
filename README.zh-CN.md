@@ -87,7 +87,7 @@ export DIMO_CODE_PROVIDER_TYPE="openai_responses"
 # 方式二：标准供应商环境变量（自动识别）
 export OPENAI_API_KEY="your-key"      # 或 ANTHROPIC_API_KEY / GEMINI_API_KEY
 
-# 检查配置、可用模型与 Prompt Cache 探测
+# 检查配置、可用模型与 Prompt Cache 实测
 dimo-code config show
 dimo-code models
 dimo-code doctor

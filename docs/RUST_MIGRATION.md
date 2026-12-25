@@ -4,7 +4,7 @@
 
 ## Rust 交互终端
 
-在仓库根目录可执行 `cargo run --locked -p dimo-cli`，或构建后运行 `./target/debug/dimo-code`（安装后可直接运行 `dimo-code`）。标准输入、输出都连接终端且未指定 `-p` 或 `--mode` 时进入连续对话。命令行附带的问题会自动发送。供应商配置可用 `dimo-code doctor` 检查。
+已配置本机 zsh 快捷函数时，输入 `dimo` 启动 Rust 交互终端，工作区为当前目录。该函数仅接管无参数交互调用，`dimo` 带参数仍使用原有 Dimo CLI。其他环境可在仓库根目录执行 `cargo run --locked -p dimo-cli`，或构建后运行 `./target/debug/dimo-code`。标准输入、输出都连接终端且未指定 `-p` 或 `--mode` 时进入连续对话。命令行附带的问题会自动发送。供应商配置可用 `./target/debug/dimo-code doctor` 检查。
 
 - 交互默认 `agent`。输入 `/切换` 按 `agent → plan → ask → agent` 轮换，也可用 `/切换 计划`、`/切换 问答`、`/切换 智能体` 或 `/mode ask` 直接指定。切换不重置会话，非 Agent 模式暂停编辑提案。单次调用仍默认 `ask`。
 - `/读取 README.md` 授权读取，`/编辑 README.md` 同时授权读取和提议编辑。`/项目 开启` 允许索引当前工作区并检索片段，`/项目 关闭` 停用。这些新增授权会开启逐轮工具审批。文件名随工具定义发送。授权在当前进程内跨 `/new` 保留，`/清除授权` 停用模型工具，不能撤回已经发送的数据。授权范围变化后含工具历史的会话可能需要 `/new`。
