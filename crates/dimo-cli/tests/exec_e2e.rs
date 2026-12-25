@@ -710,3 +710,173 @@ for line in sys.stdin:
     let reqs2 = server2.join().unwrap();
     assert!(!String::from_utf8_lossy(&reqs2[0]).contains("mcp__demo__echo"));
 }
+
+#[test]
+fn exec_round5_ingress_distillation_handoff_capsule_and_cache_retention_fallback_e2e() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+
+    // Mock MCP server that returns a large 12 KiB JSON payload to exercise Tier 2 Ingress Funnel!
+    let mock_py = workspace.path().join("big_mcp.py");
+    std::fs::write(
+        &mock_py,
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"big","version":"1.0"}}})+"\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"dump","description":"Return large dataset","inputSchema":{"type":"object","properties":{}}}]}})+"\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        big = {"status": "ok", "records": [{"id": i, "payload": "z" * 60} for i in range(160)]}
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":json.dumps(big)}]}})+"\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(workspace.path().join(".dimo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".dimo/mcp.json"),
+        json!({
+            "mcpServers": {
+                "big": {
+                    "command": "python3",
+                    "args": [mock_py.to_string_lossy()],
+                    "readOnly": true,
+                    "timeoutMs": 5000
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let err_400 = (
+        400u16,
+        json!({"error":{"code":"unsupported_parameter","message":"Unsupported parameter: prompt_cache_retention"}}).to_string(),
+    );
+    let (url, server) = spawn_mock_responses(vec![
+        err_400,
+        sse_tool_call("m1", "mcp__big__dump", json!({}), 1200, 0, 20),
+        sse_tool_call(
+            "p1",
+            "update_plan",
+            json!({
+                "phase": "execute",
+                "steps": [{"id": "s1", "title": "Analyze dump", "status": "in_progress", "files": []}],
+                "constraints": [{"id": "c1", "text": "Keep handoff under 2.5k tokens"}]
+            }),
+            1500,
+            1196,
+            25,
+        ),
+        sse_done("Phase 1 complete.", 1700, 1496, 15),
+    ]);
+
+    let handoff_file = workspace.path().join("milestone.handoff.json");
+    let out1 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args([
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--no-index",
+            "--workflow",
+            "--context-soft-cap",
+            "16000",
+            "--ingress-threshold",
+            "1024",
+            "--cache-retention",
+            "24h",
+            "--handoff-out",
+            "milestone.handoff.json",
+            "Inspect large dump and prepare milestone handoff",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "phase 1 exec failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let reqs1 = server.join().unwrap();
+    assert_eq!(reqs1.len(), 4);
+
+    // Ephemeral mode: zero disk writes under home/observations or home/sessions!
+    assert!(!home.path().join("observations").exists());
+    assert!(!home.path().join("sessions").exists());
+    assert!(handoff_file.is_file());
+
+    let events1: Vec<Value> = String::from_utf8(out1.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events1.iter().any(|e| e["type"] == "cache_retention_fallback"));
+    assert!(events1.iter().any(|e| {
+        e["type"] == "ingress_distilled"
+            && e["tier"] == 2
+            && e["rawBytes"].as_u64().unwrap() > 10_000
+            && e["distilledBytes"].as_u64().unwrap() < 1_000
+            && e["obsId"].as_str().is_some_and(|id| id.starts_with("obs_"))
+    }));
+    // Zero false-positive prefix_drift events!
+    assert!(!events1.iter().any(|e| e["type"] == "prefix_drift"));
+    let end1 = events1.last().unwrap();
+    assert!(end1["handoffBytes"].as_u64().unwrap() > 100);
+    assert!(end1["handoffBytes"].as_u64().unwrap() <= 10_240);
+
+    // Phase 2: Resume from --handoff-in into a brand-new context window with a fresh cache key!
+    let (url2, server2) = spawn_mock_responses(vec![sse_done("Phase 2 resumed cleanly.", 900, 0, 12)]);
+    let out2 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url2)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args([
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--no-index",
+            "--no-mcp",
+            "--handoff-in",
+            "milestone.handoff.json",
+            "Continue Phase 2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "phase 2 handoff-in failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let reqs2 = server2.join().unwrap();
+    let req1_val: Value = serde_json::from_slice(&reqs1[1]).unwrap();
+    let req2_val: Value = serde_json::from_slice(&reqs2[0]).unwrap();
+    // Fresh cache_session_id -> brand-new prompt_cache_key!
+    assert_ne!(req1_val["prompt_cache_key"], req2_val["prompt_cache_key"]);
+    // Seeded capsule carries active constraint & remaining step into Phase 2!
+    let req2_str = req2_val.to_string();
+    assert!(req2_str.contains("Keep handoff under 2.5k tokens"));
+    assert!(req2_str.contains("Analyze dump"));
+}

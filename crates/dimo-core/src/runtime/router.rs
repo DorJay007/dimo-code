@@ -238,7 +238,7 @@ mod tests {
                 output_tokens: 200,
                 cached_tokens: 400,
                 cache_reported: true,
-                cache_write_tokens: None,
+                ..Default::default()
             },
         );
         usage.add(
@@ -248,7 +248,7 @@ mod tests {
                 output_tokens: 100,
                 cached_tokens: 0,
                 cache_reported: true,
-                cache_write_tokens: None,
+                ..Default::default()
             },
         );
         assert_eq!(usage.total_input_tokens(), 1100);

@@ -2480,3 +2480,400 @@ fn multimodal_image_serialization_across_all_four_protocols_and_append_only() {
         }
     }
 }
+
+#[tokio::test]
+async fn stage1_ast_skeleton_masking_golden_zone_soft_cap_and_lossless_read_observation() {
+    use dimo_core::runtime::{ExtendedDiagnostic, ObservationStore};
+
+    let root = tempfile::tempdir().unwrap();
+    // Create 3 sizeable Rust files (>10 KiB each) so reading them crosses our 6k-token (24 KiB) soft cap
+    // even inside a 200k context window!
+    for name in ["mod_one.rs", "mod_two.rs", "mod_three.rs"] {
+        let mut src = format!("pub struct {}State {{ pub value: usize }}\n", name.trim_end_matches(".rs"));
+        src.push_str(&format!(
+            "pub fn run_{}(x: usize) -> usize {{\n",
+            name.trim_end_matches(".rs")
+        ));
+        for i in 0..240 {
+            src.push_str(&format!("    let step_{i} = x + {i}; // padding line for golden zone test\n"));
+        }
+        src.push_str("    x + 1\n}\n");
+        std::fs::write(root.path().join(name), src).unwrap();
+    }
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 30},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+    let done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"stage1 verified"}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1500,"input_tokens_details":{"cached_tokens":1000},"output_tokens":20},"output":[{"type":"message","content":[{"type":"output_text","text":"stage1 verified"}]}]}})
+    );
+
+    let (addr, server) = spawn_round4_server(vec![
+        (200, "text/event-stream", call("r1", "read", json!({"path": "mod_one.rs", "limit": 260}))),
+        (200, "text/event-stream", call("r2", "read", json!({"path": "mod_two.rs", "limit": 260}))),
+        (200, "text/event-stream", call("r3", "read", json!({"path": "mod_three.rs", "limit": 260}))),
+        // By turn 4, total history exceeds 24 KiB soft cap -> Stage 1 zero-LLM AST skeleton masking triggers!
+        (200, "text/event-stream", done),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let files = vec!["mod_one.rs".into(), "mod_two.rs".into(), "mod_three.rs".into()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &files).unwrap();
+    let obs_store = Arc::new(ObservationStore::new_memory());
+    policy.enable_observation_store(obs_store.clone());
+    policy.set_context_soft_cap(Some(6_000)); // 24 KiB soft cap inside a 200k window!
+    policy.set_freeze_tools(true);
+
+    let stage1_events = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+    let drift_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s1_sink = stage1_events.clone();
+    let dr_sink = drift_events.clone();
+    policy.observe_extended(Arc::new(move |diag| match diag {
+        ExtendedDiagnostic::Stage1Compacted {
+            masked_count,
+            bytes_saved,
+            ..
+        } => s1_sink.lock().unwrap().push((masked_count, bytes_saved)),
+        ExtendedDiagnostic::PrefixDrift(d) => {
+            dr_sink.lock().unwrap().push(format!("{}:{:?}", d.segment, d.message_index));
+        }
+        _ => {}
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"Inspect all three modules"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 200_000, // Huge window, proving soft cap triggers BEFORE 75% of 200k!
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "golden zone test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(out.last().unwrap()["content"], "stage1 verified");
+    // Exactly 4 main requests — ZERO extra LLM summarizer calls!
+    assert_eq!(requests.len(), 4);
+    assert!(
+        drift_events.lock().unwrap().is_empty(),
+        "PrefixDiffGuard had false positives: {:?}",
+        drift_events.lock().unwrap()
+    );
+    let s1 = stage1_events.lock().unwrap();
+    assert!(!s1.is_empty(), "expected Stage 1 zero-LLM AST masking to trigger on soft cap");
+    assert!(s1[0].0 >= 1 && s1[0].1 > 5_000);
+
+    // Inspect turn 4 request: older read output was replaced with AST skeleton + obs_<hash>!
+    let last_req_str = requests[3].to_string();
+    assert!(last_req_str.contains("ast_skeleton"));
+    assert!(last_req_str.contains("run_mod_one"));
+    assert!(last_req_str.contains("obs_"));
+
+    // Verify 100% lossless readback via ObservationStore!
+    let pointers = obs_store.pointers(10);
+    assert!(!pointers.is_empty());
+    let slice = obs_store.read_slice(&pointers[0].id, 1, 5).unwrap();
+    assert!(slice["text"].as_str().unwrap().contains("State"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn causal_failure_spans_constraint_ledger_ground_truth_and_frozen_tools_across_phases() {
+    use dimo_core::{
+        runtime::{ExtendedDiagnostic, HandoffCapsule, TaskPhase},
+        tools::ProposalDecision,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("calc.rs");
+    std::fs::write(&file, "pub fn calc() -> i32 {\n    1\n}\n").unwrap();
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+    let done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"fixed and verified"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"fixed and verified"}]}]}})
+    );
+
+    let (addr, server) = spawn_round4_server(vec![
+        // Turn 1: Plan phase sets constraint c1
+        (
+            200,
+            "text/event-stream",
+            call(
+                "p1",
+                "update_plan",
+                json!({
+                    "phase": "plan",
+                    "steps": [{"id": "s1", "title": "Update calc", "status": "in_progress", "files": ["calc.rs"]}],
+                    "constraints": [{"id": "c1", "text": "Return 2"}]
+                }),
+            ),
+        ),
+        // Turn 2: Execute phase supersedes c1 with c2
+        (
+            200,
+            "text/event-stream",
+            call(
+                "p2",
+                "update_plan",
+                json!({
+                    "phase": "execute",
+                    "steps": [{"id": "s1", "title": "Update calc", "status": "in_progress", "files": ["calc.rs"]}],
+                    "constraints": [{"id": "c2", "text": "Return 42", "supersedes": "c1", "reason": "User updated spec"}]
+                }),
+            ),
+        ),
+        // Turn 3: Broken syntax edit records causal FailureSpan
+        (
+            200,
+            "text/event-stream",
+            call(
+                "e1",
+                "propose_edits",
+                json!({"changes": [{"path": "calc.rs", "old_str": "    1", "new_str": "    42 +"}]}),
+            ),
+        ),
+        // Turn 4: Clean edit resolves causal FailureSpan into PitfallLesson
+        (
+            200,
+            "text/event-stream",
+            call(
+                "e2",
+                "propose_edits",
+                json!({"changes": [{"path": "calc.rs", "old_str": "    42 +", "new_str": "    42"}]}),
+            ),
+        ),
+        // Turn 5: Verify phase + complete
+        (200, "text/event-stream", done),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &["calc.rs".into()]).unwrap();
+    policy.enable_edit_proposals(&["calc.rs".into()]).unwrap();
+    policy.enable_workflow(None, None);
+    policy.set_freeze_tools(true);
+    let home_dir = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&home_dir)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&home_dir, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let drifts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drift_sink = drifts.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::PrefixDrift(d) = diag {
+            drift_sink.lock().unwrap().push(format!("{}:{}", d.step, d.segment));
+        }
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"Update calc.rs"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "frozen tools test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(drifts.lock().unwrap().is_empty(), "unexpected prefix drift: {:?}", drifts.lock().unwrap());
+
+    // Tool declarations stayed 100% frozen across Plan -> Execute -> edit -> Completed!
+    let tools0 = serde_json::to_vec(&requests[0]["tools"]).unwrap();
+    for req in &requests[1..] {
+        assert_eq!(serde_json::to_vec(&req["tools"]).unwrap(), tools0);
+    }
+
+    // Constraint ledger cleanly shows only c2 Active (c1 Superseded)!
+    let ledger = policy.constraint_ledger();
+    assert_eq!(ledger.active().len(), 1);
+    assert_eq!(ledger.active()[0].id, "c2");
+    assert_eq!(ledger.superseded_count(), 1);
+
+    // FailureTracker resolved the syntax failure into a 1-line PitfallLesson!
+    let tracker = policy.failure_tracker();
+    assert!(tracker.unresolved_failures().is_empty());
+    assert_eq!(tracker.pitfall_lessons().len(), 1);
+
+    // HandoffCapsule captures ground truth, active constraint c2, pitfall lesson, and AST anchor!
+    let capsule = HandoffCapsule::build(&policy, &out, Some("Milestone ready"));
+    assert_eq!(capsule.phase, TaskPhase::Completed);
+    assert_eq!(capsule.active_constraints.len(), 1);
+    assert_eq!(capsule.active_constraints[0].id, "c2");
+    assert_eq!(capsule.pitfall_lessons.len(), 1);
+    assert!(capsule.symbol_anchors.iter().any(|s| s.contains("pub fn calc")));
+}
+
+#[tokio::test]
+async fn openai_cache_retention_http_400_sticky_downgrade_and_deepseek_cache_telemetry() {
+    use dimo_core::runtime::{Event, ExtendedDiagnostic, Usage};
+
+    // Part A: OpenAI Responses `prompt_cache_retention: 24h` gets HTTP 400 -> sticky auto-downgrade!
+    let ok_done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"ok"}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":400},"output_tokens":10},"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}})
+    );
+    let err_400 = json!({
+        "error": {
+            "code": "unsupported_parameter",
+            "message": "Unsupported parameter: 'prompt_cache_retention' is not supported with this model."
+        }
+    })
+    .to_string();
+
+    let (addr, server) = spawn_round4_server(vec![
+        (400, "application/json", err_400),
+        (200, "text/event-stream", ok_done.clone()),
+        (200, "text/event-stream", ok_done),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "openai-mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "cacheRetention": "24h",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut policy = Policy::capture(Mode::Ask, root.path(), &[]).unwrap();
+    let fallbacks = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let fb_sink = fallbacks.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::CacheRetentionFallback { model, retention } = diag {
+            fb_sink.lock().unwrap().push((model, retention));
+        }
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"hello"})];
+    let turn1 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 2,
+        model: "gpt-5.3-codex",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let out1 = runtime::run(&provider, turn1, |_| Ok(())).await.unwrap();
+    assert_eq!(out1.last().unwrap()["content"], "ok");
+
+    // Second turn on the same provider/model MUST omit prompt_cache_retention immediately (sticky)!
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 2,
+        model: "gpt-5.3-codex",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let out2 = runtime::run(&provider, turn2, |_| Ok(())).await.unwrap();
+    assert_eq!(out2.last().unwrap()["content"], "ok");
+
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0]["prompt_cache_retention"], "24h");
+    assert!(reqs[1].get("prompt_cache_retention").is_none());
+    assert!(reqs[2].get("prompt_cache_retention").is_none());
+    assert_eq!(
+        *fallbacks.lock().unwrap(),
+        vec![("gpt-5.3-codex".to_owned(), "24h".to_owned())]
+    );
+
+    // Part B: DeepSeek `prompt_cache_hit_tokens` + `prompt_cache_miss_tokens` telemetry parsing!
+    let ds_sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":"deepseek ok"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":45,"prompt_cache_hit_tokens":1600,"prompt_cache_miss_tokens":400}})
+    );
+    let (ds_addr, ds_server) = spawn_round4_server(vec![(200, "text/event-stream", ds_sse)]);
+    let ds_provider: Provider = serde_json::from_value(json!({
+        "id": "deepseek",
+        "type": "openai_compatible",
+        "apiKey": "k",
+        "baseUrl": format!("http://{ds_addr}")
+    }))
+    .unwrap();
+    let ds_turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 2,
+        model: "deepseek-chat",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let mut observed_usage = Usage::default();
+    runtime::run(&ds_provider, ds_turn, |ev| {
+        if let Event::Usage(u) = ev {
+            observed_usage = u;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let _ = ds_server.join().unwrap();
+    assert!(observed_usage.cache_reported);
+    assert_eq!(observed_usage.input_tokens, 2000);
+    assert_eq!(observed_usage.cached_tokens, 1600);
+    assert_eq!(observed_usage.cache_miss_tokens, Some(400));
+    assert_eq!(observed_usage.output_tokens, 45);
+}

@@ -75,6 +75,25 @@ pub enum ExtendedDiagnostic {
         elapsed_ms: u64,
         is_error: bool,
     },
+    PrefixDrift(PrefixDrift),
+    IngressDistilled {
+        step: u32,
+        call_id: String,
+        tool_name: String,
+        tier: u8,
+        raw_bytes: usize,
+        distilled_bytes: usize,
+        obs_id: Option<String>,
+    },
+    CacheRetentionFallback {
+        model: String,
+        retention: String,
+    },
+    Stage1Compacted {
+        step: u32,
+        masked_count: usize,
+        bytes_saved: usize,
+    },
 }
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::Eventsource;
@@ -88,16 +107,34 @@ pub(crate) use cache::CacheSample;
 pub use cache::{CacheProbeRound, cache_probe};
 mod diagnostics;
 mod guard;
+mod context_health;
+mod handoff;
+mod ingress;
 mod memory;
+mod obs_store;
 mod router;
 mod subagent;
 mod telemetry;
 mod transport;
 mod workflow;
 pub use context::{ContextStats, InputBudget};
+pub use context_health::{
+    ConstraintEntry, ConstraintLedger, ConstraintStatus, FailureSpan, FailureStatus,
+    FailureTracker, PitfallLesson, PrefixDiffGuard, PrefixDrift, TailAnchorTracker,
+};
 use diagnostics::Attempt;
 pub(crate) use diagnostics::report;
 pub use diagnostics::{Detail, Diagnostic, FailedDraft, Observer, RequestError};
+pub use handoff::{HandoffCapsule, MAX_HANDOFF_CAPSULE_BYTES};
+pub use ingress::{
+    DEFAULT_FILE_READ_THRESHOLD_BYTES, DEFAULT_INGRESS_THRESHOLD_BYTES, IngressConfig,
+    IngressOutcome,
+};
+pub use memory::DEFAULT_CONTEXT_SOFT_CAP_TOKENS;
+pub use obs_store::{
+    ObservationMeta, ObservationPointer, ObservationStore, READ_OBSERVATION_TOOL,
+};
+pub(crate) use obs_store::{schema as obs_store_schema, validate as validate_obs_call};
 pub use router::{BudgetExceeded, BudgetGuardrails, ModelRole, ModelRouter, RoleUsage};
 pub use subagent::{MAX_SUBAGENT_DEPTH, SUBAGENT_TOOL_NAME, SubagentConfig, SubagentReport};
 pub(crate) use subagent::{schema as subagent_schema, validate as validate_subagent_call};
@@ -130,6 +167,8 @@ pub struct Usage {
     pub cache_reported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_miss_tokens: Option<u64>,
     pub output_tokens: u64,
 }
 
@@ -144,6 +183,13 @@ impl Usage {
                 self.cache_write_tokens
                     .unwrap_or_default()
                     .saturating_add(written),
+            );
+        }
+        if let Some(missed) = other.cache_miss_tokens {
+            self.cache_miss_tokens = Some(
+                self.cache_miss_tokens
+                    .unwrap_or_default()
+                    .saturating_add(missed),
             );
         }
     }
@@ -196,6 +242,10 @@ impl Usage {
         {
             self.cache_write_tokens = Some(written);
         }
+        if let Some(missed) = u["prompt_cache_miss_tokens"].as_u64() {
+            self.cache_reported = true;
+            self.cache_miss_tokens = Some(missed);
+        }
         if let Some(n) = u[input].as_u64().or_else(|| u["prompt_tokens"].as_u64()) {
             self.input_tokens = if protocol == Anthropic {
                 n.saturating_add(self.cached_tokens)
@@ -203,6 +253,8 @@ impl Usage {
             } else {
                 n
             };
+        } else if let Some(missed) = self.cache_miss_tokens {
+            self.input_tokens = self.cached_tokens.saturating_add(missed);
         }
         if let Some(n) = u[output]
             .as_u64()
@@ -265,6 +317,14 @@ pub trait TextProvider {
         turn.budget
     }
     fn remember_budget(&self, _turn: &Turn<'_>, _budget: InputBudget) {}
+    fn distill_ingress_tier3(
+        &self,
+        _turn: &Turn<'_>,
+        outcome: ingress::IngressOutcome,
+        _cfg: IngressConfig,
+    ) -> impl Future<Output = ingress::IngressOutcome> {
+        std::future::ready(outcome)
+    }
     fn stream(
         &self,
         turn: Turn<'_>,
@@ -354,6 +414,7 @@ async fn run_active(
     let mut bytes = 0;
     let mut budget = provider.calibrated_budget(&turn);
     let mut loop_guard = guard::LoopGuard::default();
+    let mut tail_anchor = TailAnchorTracker::default();
     let run_started = std::time::Instant::now();
     let mut subagent_calls_used: u32 = 0;
     let mut verify_attempts: u32 = policy
@@ -450,6 +511,7 @@ async fn run_active(
             if let Some((index, record)) = checkpoint {
                 messages.get_mut(index).context("摘要位置无效")?["contextCheckpoint"] = record;
                 loop_guard.on_compaction(index + 1);
+                tail_anchor.note_compaction();
             }
             match result {
                 Err(error)
@@ -530,6 +592,11 @@ async fn run_active(
                     compressed_bytes: outcome.compressed_bytes,
                 });
                 if outcome.passed {
+                    policy.resolve_failure(
+                        &verify_cfg.command,
+                        &format!("Verify passed (attempt {verify_attempts})"),
+                        step,
+                    );
                     if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Completed)
                     {
                         policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
@@ -546,6 +613,14 @@ async fn run_active(
                     return Ok(messages);
                 }
                 if verify_attempts <= verify_cfg.max_retries && step < turn.max_turns {
+                    let fail_msg_idx = messages.len() + 1;
+                    policy.record_failure(
+                        &verify_cfg.command,
+                        "verify",
+                        &outcome.summary,
+                        step,
+                        fail_msg_idx,
+                    );
                     if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Execute) {
                         policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
                             step,
@@ -730,6 +805,33 @@ async fn run_active(
                         crate::tools::post_edit::check_syntax_batch(&modified_files);
                     let check_diagnostics =
                         crate::tools::post_edit::run_checks(&policy, &modified_paths).await;
+                    if syntax_diagnostics.is_empty() && check_diagnostics.is_empty() {
+                        for path in &all_affected_paths {
+                            policy.resolve_failure(path, &receipt, step);
+                        }
+                    } else {
+                        let fail_idx = messages.len() + 1;
+                        for diag in &syntax_diagnostics {
+                            policy.record_failure(
+                                &diag.path,
+                                "syntax",
+                                &format!("L{}: {}", diag.line, diag.message),
+                                step,
+                                fail_idx,
+                            );
+                        }
+                        for chk in &check_diagnostics {
+                            for path in &modified_paths {
+                                policy.record_failure(
+                                    path,
+                                    &chk.tool,
+                                    &chk.diagnostics.join("; "),
+                                    step,
+                                    fail_idx,
+                                );
+                            }
+                        }
+                    }
                     let mut notice = "Changes applied atomically to disk. Re-read any modified file before editing it again. Continue remaining edits/verification or provide your final summary.".to_owned();
                     if !syntax_diagnostics.is_empty() || !check_diagnostics.is_empty() {
                         notice.push_str(" WARNING: post-edit checks detected syntax/compile issues below; fix them before finishing.");
@@ -897,6 +999,23 @@ async fn run_active(
                 let msg = workflow::apply_update(&policy, call, step)?;
                 emit(Event::Tool(call, true))?;
                 slots.push(Slot::Ready(msg, true));
+            } else if call.name == READ_OBSERVATION_TOOL {
+                let scope = policy.scope(call)?;
+                let store = policy.observation_store().context("观测归档未启用")?;
+                emit(Event::Tool(call, false))?;
+                let (content, is_error) = obs_store::execute(store, call)?;
+                emit(Event::Tool(call, true))?;
+                slots.push(Slot::Ready(
+                    json!({
+                        "role": "tool",
+                        "toolCallId": call.id,
+                        "toolName": call.name,
+                        "content": content,
+                        "isError": is_error,
+                        "snapshotScope": scope
+                    }),
+                    true,
+                ));
             } else if call.name == SUBAGENT_TOOL_NAME {
                 emit(Event::Tool(call, false))?;
                 subagent_calls.push(call.clone());
@@ -1061,6 +1180,80 @@ async fn run_active(
             }
         }
         let base_message_index = messages.len();
+        // 3-Tier Ingress Distillation Funnel: offload oversized outputs before they pollute context.
+        let ingress_cfg = policy.ingress_config();
+        if ingress_cfg.enabled
+            && let Some(obs_store) = policy.observation_store().cloned()
+        {
+            for (idx, (call, result)) in calls.iter().zip(results.iter_mut()).enumerate() {
+                if was_intercepted[idx] && call.name == SUBAGENT_TOOL_NAME {
+                    continue;
+                }
+                if let Some(raw_text) = result["content"].as_str() {
+                    let mut outcome = ingress::distill_sync(
+                        &obs_store,
+                        &call.name,
+                        &call.arguments,
+                        raw_text,
+                        ingress_cfg,
+                    );
+                    if ingress_cfg.distill_aux && outcome.tier >= 2 {
+                        outcome = provider
+                            .distill_ingress_tier3(&turn, outcome, ingress_cfg)
+                            .await;
+                    }
+                    if outcome.tier >= 1 && outcome.distilled_bytes < outcome.raw_bytes {
+                        policy.diagnose(ExtendedDiagnostic::IngressDistilled {
+                            step,
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            tier: outcome.tier,
+                            raw_bytes: outcome.raw_bytes,
+                            distilled_bytes: outcome.distilled_bytes,
+                            obs_id: outcome.obs_id.clone(),
+                        });
+                        result["content"] = Value::String(outcome.content);
+                    }
+                }
+            }
+        }
+        // Track shell failures in causal FailureTracker.
+        for (idx, (call, result)) in calls.iter().zip(&results).enumerate() {
+            if call.name == "run_shell"
+                && let Some(content) = result["content"].as_str()
+            {
+                let cmd = call.arguments["command"]
+                    .as_str()
+                    .unwrap_or("run_shell");
+                if content.contains("timed_out=true")
+                    || (!content.contains("exit_code=Some(0)")
+                        && content.contains("exit_code=Some("))
+                {
+                    policy.record_failure(cmd, "run_shell", content, step, base_message_index + idx);
+                } else if content.contains("exit_code=Some(0)") {
+                    policy.resolve_failure(cmd, "run_shell exit 0", step);
+                }
+            }
+        }
+        // Cache-Safe Tail Attention Anchor: append compact active reminder ONLY to newest tool
+        // output at cadence >= 8 turns or post-compaction (never mutates any prior message!).
+        let soft_cap_bytes = policy
+            .context_soft_cap_tokens()
+            .unwrap_or(DEFAULT_CONTEXT_SOFT_CAP_TOKENS)
+            .saturating_mul(4);
+        let ledger_snap = policy.constraint_ledger();
+        let wf_snap = policy.workflow_snapshot();
+        if let Some(anchor_text) = tail_anchor.maybe_build_anchor(
+            step,
+            stats.used,
+            soft_cap_bytes,
+            &ledger_snap,
+            wf_snap.as_ref(),
+        ) && let Some(last_res) = results.last_mut()
+            && let Some(existing) = last_res["content"].as_str()
+        {
+            last_res["content"] = Value::String(format!("{existing}\n\n{anchor_text}"));
+        }
         loop_guard.observe(&policy, &calls, &results, base_message_index, &was_intercepted);
         for (call, result) in calls.iter().zip(&results) {
             emit(Event::ToolResult(
@@ -1073,16 +1266,43 @@ async fn run_active(
     bail!("已达到最大模型轮数")
 }
 
+struct PrefixSnapshotParts {
+    system_bytes: Vec<u8>,
+    tools_bytes: Vec<u8>,
+    row_bytes: Vec<Vec<u8>>,
+    retention_sent: Option<String>,
+}
+
 impl Provider {
+    fn is_retention_unsupported(&self, model: &str) -> bool {
+        self.retention_unsupported
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(model))
+    }
+
+    fn mark_retention_unsupported(&self, model: &str) {
+        if let Ok(mut set) = self.retention_unsupported.lock() {
+            set.insert(model.to_owned());
+        }
+    }
+
     pub fn take_failed_draft(&self) -> Option<FailedDraft> {
         self.draft.lock().ok()?.take()
     }
     pub fn build_request_payload(&self, t: &Turn<'_>) -> Result<Vec<u8>> {
-        let (_, _, payload, _) = self.build_request_parts(t, false)?;
+        let (_, _, payload, _, _) = self.build_request_parts(t, false)?;
         Ok(payload)
     }
 
     fn request(&self, t: &Turn<'_>) -> Result<(reqwest::RequestBuilder, ContextStats)> {
+        self.build_request(t, false).map(|(req, stats, _)| (req, stats))
+    }
+
+    fn request_with_prefix(
+        &self,
+        t: &Turn<'_>,
+    ) -> Result<(reqwest::RequestBuilder, ContextStats, PrefixSnapshotParts)> {
         self.build_request(t, false)
     }
 
@@ -1090,8 +1310,9 @@ impl Provider {
         &self,
         t: &Turn<'_>,
         keep_latest: bool,
-    ) -> Result<(reqwest::RequestBuilder, ContextStats)> {
-        let (endpoint, auth, payload, stats) = self.build_request_parts(t, keep_latest)?;
+    ) -> Result<(reqwest::RequestBuilder, ContextStats, PrefixSnapshotParts)> {
+        let (endpoint, auth, payload, stats, prefix_parts) =
+            self.build_request_parts(t, keep_latest)?;
         let client = self.http_client()?;
         let mut req = client
             .post(endpoint)
@@ -1113,14 +1334,20 @@ impl Provider {
                 req.header(auth, &self.api_key)
             };
         }
-        Ok((req, stats))
+        Ok((req, stats, prefix_parts))
     }
 
     fn build_request_parts(
         &self,
         t: &Turn<'_>,
         keep_latest: bool,
-    ) -> Result<(String, &'static str, Vec<u8>, ContextStats)> {
+    ) -> Result<(
+        String,
+        &'static str,
+        Vec<u8>,
+        ContextStats,
+        PrefixSnapshotParts,
+    )> {
         ensure!(self.ready(), "请设置 DIMO_CODE_API_KEY 或配置供应商");
         let base = self.base_url.trim_end_matches('/');
         let url = reqwest::Url::parse(base).map_err(|_| anyhow!("无效的 Base URL"))?;
@@ -1368,6 +1595,7 @@ impl Provider {
             body.insert("tools".into(), schema);
         }
         body.insert("stream".into(), json!(true));
+        let mut retention_sent: Option<String> = None;
         let (endpoint, auth) = match self.protocol {
             OpenaiResponses => {
                 if cache_enabled && !body.contains_key("prompt_cache_key") {
@@ -1381,6 +1609,19 @@ impl Provider {
                     ]);
                     let hash = Sha256::digest(serde_json::to_vec(&prefix)?);
                     body.insert("prompt_cache_key".into(), json!(format!("{hash:x}")));
+                }
+                if cache_enabled
+                    && !body.contains_key("prompt_cache_retention")
+                    && !self.is_retention_unsupported(t.model)
+                    && let Some(ret) = t
+                        .policy
+                        .cache_retention()
+                        .or(self.cache_retention.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    body.insert("prompt_cache_retention".into(), json!(ret));
+                    retention_sent = Some(ret.to_owned());
                 }
                 if developer_prefix {
                     body.remove("instructions");
@@ -1492,18 +1733,52 @@ impl Provider {
             GeminiAiStudio => "contents",
             _ => "messages",
         };
+        let system_bytes = t.system.as_bytes().to_vec();
+        let tools_bytes = body
+            .get("tools")
+            .and_then(|v| serde_json::to_vec(v).ok())
+            .unwrap_or_default();
         let tokens = context::input_tokens(t.context_window, &body);
         let (payload, mut stats) = layout.pack(body, key, t.budget.limit(tokens))?;
         if stats.compacted && !keep_latest && !duplicates.is_empty() {
             return self.build_request_parts(t, true);
         }
+        let row_bytes = serde_json::from_slice::<Value>(&payload)
+            .ok()
+            .and_then(|parsed| {
+                parsed[key].as_array().map(|arr| {
+                    arr.iter()
+                        .map(|r| serde_json::to_vec(r).unwrap_or_default())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
         stats.input_tokens_limit = tokens;
         stats.duplicates = duplicates.len();
-        Ok((endpoint, auth, payload, stats))
+        Ok((
+            endpoint,
+            auth,
+            payload,
+            stats,
+            PrefixSnapshotParts {
+                system_bytes,
+                tools_bytes,
+                row_bytes,
+                retention_sent,
+            },
+        ))
     }
 }
 
 impl TextProvider for Provider {
+    fn distill_ingress_tier3(
+        &self,
+        turn: &Turn<'_>,
+        outcome: ingress::IngressOutcome,
+        cfg: IngressConfig,
+    ) -> impl Future<Output = ingress::IngressOutcome> {
+        ingress::distill_tier3_aux(self, turn, outcome, cfg)
+    }
     fn subagent_model<'a>(&'a self, turn: &Turn<'a>) -> &'a str {
         self.subagent_model
             .as_deref()
@@ -1562,21 +1837,24 @@ impl TextProvider for Provider {
             ..t
         };
         let build = Attempt::new(0);
-        let (mut request, mut stats) = self
-            .request(&t)
+        let (mut request, mut stats, mut prefix_parts) = self
+            .request_with_prefix(&t)
             .map_err(|error| build.failure("build", "requestInvalid", error.to_string(), false))?;
+        let mut active_messages_override: Option<Vec<Value>> = None;
+        let mut intentional_reset = false;
         if let Some(plan) = memory::plan(&t, stats) {
             let handle = t
                 .policy
                 .archive_history(&plan.fingerprint, &t.messages[..plan.cut])
                 .await?;
+            let is_new_compaction = plan.saved.is_none();
             let mut record = if let Some(saved) = plan.saved.as_ref() {
                 saved.clone()
             } else {
                 tokio::time::timeout(t.timeout, t.policy.check_egress(t.messages))
                     .await
                     .context("摘要前授权复核超时")??;
-                if self.history_summary != Some(false) {
+                if plan.stage1_view.is_none() && self.history_summary != Some(false) {
                     emit(Event::Summarizing)?;
                 }
                 diagnostics::update(|trace| trace.summary = true);
@@ -1585,12 +1863,21 @@ impl TextProvider for Provider {
                     trace.summary = false;
                     trace.attempt = 1;
                 });
+                if record["stage"] == 1 {
+                    let mut step = 0;
+                    diagnostics::update(|trace| step = trace.step);
+                    t.policy.diagnose(ExtendedDiagnostic::Stage1Compacted {
+                        step,
+                        masked_count: plan.stage1_masked_count,
+                        bytes_saved: plan.stage1_bytes_saved,
+                    });
+                }
                 emit(Event::Checkpoint(plan.cut - 1, record.clone(), cost))?;
                 record
             };
             record["historyHandle"] = json!(handle);
             let shorter = plan.view(t.messages, &record);
-            if let Ok((candidate, mut packed)) = self.request(&Turn {
+            if let Ok((candidate, mut packed, cand_prefix)) = self.request_with_prefix(&Turn {
                 messages: &shorter,
                 ..t
             }) && packed.original < stats.original
@@ -1601,6 +1888,23 @@ impl TextProvider for Provider {
                 packed.semantic = record["summary"].is_object();
                 request = candidate;
                 stats = packed;
+                prefix_parts = cand_prefix;
+                active_messages_override = Some(shorter);
+                intentional_reset = is_new_compaction;
+            }
+        }
+        // Offline Pre-Send PrefixDiffGuard: verify [system, tools, history_prefix] invariance!
+        {
+            let mut step = 0;
+            diagnostics::update(|trace| step = trace.step);
+            if let Some(drift) = t.policy.check_prefix_drift(
+                step,
+                &prefix_parts.system_bytes,
+                &prefix_parts.tools_bytes,
+                &prefix_parts.row_bytes,
+                intentional_reset,
+            ) {
+                t.policy.diagnose(ExtendedDiagnostic::PrefixDrift(drift));
             }
         }
         stats.stale = stale;
@@ -1609,8 +1913,43 @@ impl TextProvider for Provider {
         tokio::time::timeout(t.timeout, t.policy.check_egress(t.messages))
             .await
             .context("发送前授权复核超时")??;
-        self.send(request, &t, stats.used, RequestKind::Main, &mut emit)
+        let retention_sent = prefix_parts.retention_sent.clone();
+        match self
+            .send(request, &t, stats.used, RequestKind::Main, &mut emit)
             .await
+        {
+            Err(error)
+                if retention_sent.is_some()
+                    && error
+                        .downcast_ref::<RequestError>()
+                        .is_some_and(|req_err| req_err.code == "cacheRetentionUnsupported") =>
+            {
+                let retention = retention_sent.unwrap();
+                self.mark_retention_unsupported(t.model);
+                t.policy.diagnose(ExtendedDiagnostic::CacheRetentionFallback {
+                    model: t.model.to_owned(),
+                    retention,
+                });
+                let rebuild_turn = if let Some(ref shorter) = active_messages_override {
+                    Turn {
+                        messages: shorter,
+                        ..t
+                    }
+                } else {
+                    t
+                };
+                let (retry_req, retry_stats, _) = self.request_with_prefix(&rebuild_turn)?;
+                self.send(
+                    retry_req,
+                    &rebuild_turn,
+                    retry_stats.used,
+                    RequestKind::Main,
+                    &mut emit,
+                )
+                .await
+            }
+            other => other,
+        }
     }
 }
 

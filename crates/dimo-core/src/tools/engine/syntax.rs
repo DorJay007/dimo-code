@@ -130,6 +130,32 @@ fn markdown(src: &str) -> Syntax {
     result
 }
 
+pub(crate) fn extract_symbol_skeleton(ext: &str, src: &str, max_symbols: usize) -> Vec<String> {
+    let parsed = parse(ext, src);
+    let mut out = Vec::new();
+    for def in parsed.defs {
+        if matches!(
+            def.kind.as_str(),
+            "assignment" | "let_declaration" | "variable_declarator" | "declaration"
+        ) && def.end == def.start
+        {
+            continue;
+        }
+        let sig = def.signature.trim();
+        let compact: String = sig.chars().take(100).collect();
+        let entry = if def.scope.is_empty() {
+            format!("L{}-L{} {}", def.start, def.end, compact)
+        } else {
+            format!("L{}-L{} [{}] {}", def.start, def.end, def.scope, compact)
+        };
+        out.push(entry);
+        if out.len() >= max_symbols {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) fn parse(ext: &str, src: &str) -> Syntax {
     if matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx") {
         return markdown(src);

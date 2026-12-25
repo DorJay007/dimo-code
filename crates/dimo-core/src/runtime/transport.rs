@@ -218,6 +218,19 @@ impl Provider {
                     let _ =
                         tokio::time::timeout(Duration::from_secs(2).min(turn.timeout), read).await;
                     let frame = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    if status == 400 {
+                        let raw_lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                        if raw_lower.contains("prompt_cache_retention") {
+                            return Err(attempt
+                                .failure(
+                                    "http",
+                                    "cacheRetentionUnsupported",
+                                    "模型或中转不支持 prompt_cache_retention，将自动降级重试",
+                                    false,
+                                )
+                                .into());
+                        }
+                    }
                     if status == 413 || (matches!(status, 400 | 422) && context_error(&frame)) {
                         return Err(attempt
                             .failure(

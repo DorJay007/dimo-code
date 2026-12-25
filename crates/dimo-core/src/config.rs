@@ -25,6 +25,10 @@ pub struct Provider {
     pub subagent_model: Option<String>,
     #[serde(default)]
     pub cache_ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub cache_retention: Option<String>,
+    #[serde(skip)]
+    pub(crate) retention_unsupported: std::sync::Mutex<std::collections::BTreeSet<String>>,
     #[serde(skip)]
     pub(crate) draft: std::sync::Mutex<Option<crate::runtime::FailedDraft>>,
     #[serde(skip)]
@@ -88,6 +92,8 @@ pub struct Config {
     pub timeout_ms: u64,
     pub max_turns: u32,
     pub context_window: Option<usize>,
+    pub context_soft_cap: Option<usize>,
+    pub cache_retention: Option<String>,
     version: Option<u32>,
 }
 fn var(k: &str) -> String {
@@ -172,6 +178,9 @@ impl Config {
             }
             if p.subagent_model.is_none() {
                 p.subagent_model = c.subagent_model.clone();
+            }
+            if p.cache_retention.is_none() {
+                p.cache_retention = c.cache_retention.clone();
             }
             p.usage_file = usage_file.clone();
             use Protocol::*;
