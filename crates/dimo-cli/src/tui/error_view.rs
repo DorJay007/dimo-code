@@ -248,6 +248,18 @@ impl ErrorReport {
                     "持续失败时可凭诊断中的 requestId 向供应商/中转排查".to_owned(),
                 ],
             ),
+            ("authorization", "toolScopeMismatch", _) => (
+                ErrorCategory::Policy,
+                ErrorSeverity::Warn,
+                format!("会话工具授权范围不匹配 [{}:{}]", req.stage, req.code),
+                format!("授权作用域不匹配 · {save_note}"),
+                vec![
+                    "输入 /status 检查当前模式、项目检索、Shell 工具或 --allow-read 授权范围"
+                        .to_owned(),
+                    "若处于受限 --allow-read 模式，请使用相同的授权文件集；或输入 /new 开启新会话"
+                        .to_owned(),
+                ],
+            ),
             ("authorization", _, _) => (
                 ErrorCategory::Policy,
                 ErrorSeverity::Warn,
@@ -295,6 +307,32 @@ impl ErrorReport {
                     "若中转不兼容 prompt_cache，可在配置中设 \"promptCache\": false".to_owned(),
                 ],
             ),
+            ("build", _, _) if is_tool_scope_or_policy_message(&safe_detail) => (
+                ErrorCategory::Policy,
+                ErrorSeverity::Warn,
+                format!("会话工具授权范围不匹配 [{}:{}]", req.stage, req.code),
+                format!("授权作用域不匹配 · {save_note}"),
+                vec![
+                    "输入 /status 检查当前模式、项目检索、Shell 工具或 --allow-read 授权范围"
+                        .to_owned(),
+                    "若处于受限 --allow-read 模式，请使用相同的授权文件集；或输入 /new 开启新会话"
+                        .to_owned(),
+                ],
+            ),
+            ("build", _, _)
+                if safe_detail.contains("超出上下文") || safe_detail.contains("过长的上下文") =>
+            {
+                (
+                    ErrorCategory::ContextLimit,
+                    ErrorSeverity::Warn,
+                    "超出模型上下文窗口".to_owned(),
+                    format!("上下文超限 · {save_note}"),
+                    vec![
+                        "输入 /new 开启新会话，或缩小大文件读取范围".to_owned(),
+                        "输入 /status 查看字节预算与窗口配置".to_owned(),
+                    ],
+                )
+            }
             ("build", _, _) => (
                 ErrorCategory::Config,
                 ErrorSeverity::Error,
@@ -579,7 +617,25 @@ impl ErrorReport {
     }
 }
 
+fn is_tool_scope_or_policy_message(text: &str) -> bool {
+    text.contains("历史工具需重新授权")
+        || text.contains("工具历史需重新授权")
+        || text.contains("相同文件集和内容版本")
+        || text.contains("未授权的工具")
+        || text.contains("文件未授权")
+        || text.contains("项目未授权")
+        || text.contains("本次授权已撤销")
+        || text.contains("未开启 Shell 会话")
+        || text.contains("未开启历史切片")
+        || text.contains("只允许工作区相对路径")
+        || text.contains("项目索引范围或内容已变化")
+        || text.contains("授权文件已变化")
+}
+
 fn is_edit_or_txn_message(text: &str) -> bool {
+    if is_tool_scope_or_policy_message(text) {
+        return false;
+    }
     let lower = text.to_ascii_lowercase();
     text.contains("编辑")
         || text.contains("提案")
@@ -748,5 +804,83 @@ mod tests {
         assert_eq!(report.category, ErrorCategory::Transaction);
         assert!(!report.had_partial_output);
         assert!(report.summary.contains("docs/ARCHITECTURE.md 内容或权限冲突"));
+    }
+
+    #[test]
+    fn tool_scope_mismatch_is_classified_as_policy_not_config_or_doctor() {
+        let detail = "历史工具需重新授权相同文件集和内容版本；旧版工具会话请新建会话";
+
+        // 1. Primary typed RequestError from runtime: authorization:toolScopeMismatch
+        let auth_req = RequestError {
+            stage: "authorization",
+            code: "toolScopeMismatch",
+            safe_detail: detail.into(),
+            causes: vec![],
+            request_bytes: 0,
+            elapsed_ms: 0,
+            status: None,
+            request_id: None,
+            step: 1,
+            attempt: 0,
+            retryable: false,
+            partial: false,
+        };
+        let auth_report = ErrorReport::from_anyhow(&auth_req.into(), &ctx());
+        assert_eq!(auth_report.category, ErrorCategory::Policy);
+        assert_eq!(auth_report.severity, ErrorSeverity::Warn);
+        assert!(!auth_report.badge.contains("配置错误"));
+        assert!(auth_report.badge.contains("授权作用域不匹配"));
+        for s in &auth_report.suggestions {
+            assert!(!s.contains("Base URL"), "must not mislead about Base URL: {s}");
+            assert!(!s.contains("dimo-code doctor"), "must not mislead with doctor: {s}");
+        }
+
+        // 2. Defense-in-depth: even if stage is "build" / code "requestInvalid", scope error
+        //    must still classify as Policy instead of Config.
+        let build_req = RequestError {
+            stage: "build",
+            code: "requestInvalid",
+            safe_detail: detail.into(),
+            causes: vec![],
+            request_bytes: 0,
+            elapsed_ms: 0,
+            status: None,
+            request_id: None,
+            step: 1,
+            attempt: 0,
+            retryable: false,
+            partial: false,
+        };
+        let build_report = ErrorReport::from_anyhow(&build_req.into(), &ctx());
+        assert_eq!(build_report.category, ErrorCategory::Policy);
+        assert!(!build_report.badge.contains("配置错误"));
+        for s in &build_report.suggestions {
+            assert!(!s.contains("Base URL"), "must not mislead about Base URL: {s}");
+            assert!(!s.contains("dimo-code doctor"), "must not mislead with doctor: {s}");
+        }
+
+        // 3. Fallback anyhow error must NOT be misclassified as Transaction due to "内容版本".
+        let raw_report = ErrorReport::from_anyhow(&anyhow::anyhow!("{detail}"), &ctx());
+        assert_eq!(raw_report.category, ErrorCategory::Policy);
+        assert_ne!(raw_report.category, ErrorCategory::Transaction);
+
+        // 4. Genuine Base URL config error still classifies as Config.
+        let cfg_req = RequestError {
+            stage: "build",
+            code: "requestInvalid",
+            safe_detail: "无效的 Base URL".into(),
+            causes: vec![],
+            request_bytes: 0,
+            elapsed_ms: 0,
+            status: None,
+            request_id: None,
+            step: 1,
+            attempt: 0,
+            retryable: false,
+            partial: false,
+        };
+        let cfg_report = ErrorReport::from_anyhow(&cfg_req.into(), &ctx());
+        assert_eq!(cfg_report.category, ErrorCategory::Config);
+        assert!(cfg_report.badge.contains("配置错误"));
     }
 }
