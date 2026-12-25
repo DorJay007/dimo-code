@@ -190,7 +190,9 @@ pub fn is_sensitive_path(path: &str) -> bool {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<(i32, String, String)> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::process_group::configure_process_group(&mut cmd);
+    let mut child = cmd
         .args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -199,6 +201,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         .stderr(Stdio::piped())
         .spawn()
         .context("无法启动 git 命令")?;
+    let pgid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -219,14 +222,29 @@ fn run_git(root: &Path, args: &[&str]) -> Result<(i32, String, String)> {
 
     let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                crate::process_group::reap_lingering_process_group(
+                    pgid,
+                    Duration::from_millis(50),
+                );
+                break status;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = crate::process_group::terminate_child_process_group(
+                    &mut child,
+                    crate::process_group::DEFAULT_GRACE_PERIOD,
+                );
                 bail!("git 命令执行超时");
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                let _ = crate::process_group::terminate_child_process_group(
+                    &mut child,
+                    crate::process_group::DEFAULT_GRACE_PERIOD,
+                );
+                return Err(err.into());
+            }
         }
     };
     let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();

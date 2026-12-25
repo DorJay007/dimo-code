@@ -710,7 +710,7 @@ fn main() -> ExitCode {
     let json_mode = args.mode.as_deref() == Some("json") || exec_json;
     execute(args, json_mode).unwrap_or_else(|e| {
         if e.downcast_ref::<io::Error>()
-            .is_some_and(|x| x.kind() == io::ErrorKind::BrokenPipe)
+            .is_some_and(tui::is_fatal_io)
         {
             return ExitCode::SUCCESS;
         }
@@ -719,7 +719,7 @@ fn main() -> ExitCode {
         } else if json_mode {
             let _ = record(json!({"type":"error","message":e.to_string()}));
         } else {
-            eprintln!("dimo-code error: {e}");
+            let _ = writeln!(io::stderr(), "dimo-code error: {e}");
         }
         ExitCode::FAILURE
     })

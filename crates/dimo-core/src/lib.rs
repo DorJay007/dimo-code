@@ -3,6 +3,7 @@ pub mod attachments;
 pub mod config;
 pub mod mcp;
 pub mod memory_store;
+pub mod process_group;
 pub mod runtime;
 pub mod session;
 pub mod skills;

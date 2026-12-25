@@ -7,8 +7,8 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -314,7 +314,59 @@ pub(super) fn validate(call: &Call) -> Result<()> {
 #[derive(Default)]
 struct Job {
     stop: AtomicBool,
+    pgid: AtomicU32,
+    done: (Mutex<bool>, Condvar),
     result: Mutex<Option<String>>,
+}
+
+impl Job {
+    fn mark_done(&self) {
+        let mut finished = self.done.0.lock().unwrap();
+        *finished = true;
+        self.done.1.notify_all();
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            let pgid = self.pgid.load(Ordering::Acquire);
+            if pgid != 0 {
+                crate::process_group::send_sigterm_process_group(pgid);
+            }
+        }
+    }
+
+    fn wait_done(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut finished = self.done.0.lock().unwrap();
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, wait_res) = self.done.1.wait_timeout(finished, remaining).unwrap();
+            finished = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        if !*finished {
+            #[cfg(unix)]
+            {
+                let pgid = self.pgid.load(Ordering::Acquire);
+                if pgid != 0 {
+                    crate::process_group::send_sigkill_process_group(pgid);
+                }
+            }
+        }
+    }
+}
+
+struct JobDoneGuard<'a>(&'a Job);
+impl Drop for JobDoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
 }
 pub(super) struct Session {
     pub id: String,
@@ -428,6 +480,160 @@ async fn shell_lifecycle() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn shell_cancel_and_session_drop_reaps_entire_process_group_including_grandchildren()
+-> Result<()> {
+    fn pid_alive(pid: u32) -> bool {
+        i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|p| {
+                matches!(
+                    rustix::process::test_kill_process(p),
+                    Ok(()) | Err(rustix::io::Errno::PERM)
+                )
+            })
+    }
+
+    async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+                && pid > 0
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pid file {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let run = |args: Value| Call::parse("id", "run_shell", &args.to_string()).unwrap();
+
+    // Case 1: Foreground future cancellation (dropping dispatch future) must reap both
+    // the direct shell and its spawned grandchild `sleep 60` process group.
+    {
+        let mut policy = Policy::capture(Mode::Agent, root.path(), &[])?;
+        policy.require_approval(|_, answer| {
+            let _ = answer.send(true);
+            Ok(())
+        });
+        policy.enable_shell()?;
+        let session = policy.shell.as_ref().unwrap().clone();
+        let grandchild_file = root.path().join("fg_grandchild.pid");
+        let cmd = format!(
+            "sleep 60 & echo $! > '{}' ; wait",
+            grandchild_file.display()
+        );
+        let call = run(json!({"command": cmd, "timeout_ms": 30000}));
+        let mut fut = Box::pin(session.dispatch(&call));
+
+        // Poll the future while waiting for the grandchild PID to be written.
+        let grandchild_pid = tokio::select! {
+            _ = &mut fut => panic!("shell command exited unexpectedly before cancellation"),
+            pid = wait_for_pid_file(&grandchild_file) => pid,
+        };
+
+        let pgid = {
+            let jobs = session.jobs.lock().unwrap();
+            jobs.values()
+                .map(|j| j.pgid.load(Ordering::Acquire))
+                .find(|&p| p != 0)
+                .expect("expected spawned shell job pgid")
+        };
+        assert!(
+            crate::process_group::process_group_alive(pgid),
+            "process group -{pgid} should be alive before cancellation"
+        );
+        assert!(
+            pid_alive(grandchild_pid),
+            "grandchild sleep pid {grandchild_pid} should be alive before cancellation"
+        );
+
+        // Drop the foreground future -> triggers Cancel::drop -> SIGTERM -> grace -> SIGKILL + wait.
+        drop(fut);
+
+        assert!(
+            !crate::process_group::process_group_alive(pgid),
+            "process group -{pgid} must be completely reaped after foreground cancel"
+        );
+        assert!(
+            !pid_alive(grandchild_pid),
+            "grandchild sleep pid {grandchild_pid} must be dead after foreground cancel"
+        );
+        let kill_zero = std::process::Command::new("/bin/kill")
+            .args(["-0", &format!("-{pgid}")])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(
+            !kill_zero.success(),
+            "`kill -0 -{pgid}` must fail (no processes left in group)"
+        );
+    }
+
+    // Case 2: Background shell task with grandchild must be completely reaped when
+    // Policy / Session is dropped (e.g. on TUI shutdown).
+    {
+        let mut policy = Policy::capture(Mode::Agent, root.path(), &[])?;
+        policy.require_approval(|_, answer| {
+            let _ = answer.send(true);
+            Ok(())
+        });
+        policy.enable_shell()?;
+        let grandchild_file = root.path().join("bg_grandchild.pid");
+        let cmd = format!(
+            "sleep 60 & echo $! > '{}' ; wait",
+            grandchild_file.display()
+        );
+        let _ = policy
+            .shell
+            .as_ref()
+            .unwrap()
+            .dispatch(&run(json!({"command": cmd, "background": true})))
+            .await?;
+
+        let grandchild_pid = wait_for_pid_file(&grandchild_file).await;
+        let pgid = {
+            let jobs = policy.shell.as_ref().unwrap().jobs.lock().unwrap();
+            jobs.values()
+                .map(|j| j.pgid.load(Ordering::Acquire))
+                .find(|&p| p != 0)
+                .expect("expected background shell job pgid")
+        };
+        assert!(crate::process_group::process_group_alive(pgid));
+        assert!(pid_alive(grandchild_pid));
+
+        // Dropping policy drops Session -> stop_all() -> full process-group reap.
+        drop(policy);
+
+        assert!(
+            !crate::process_group::process_group_alive(pgid),
+            "background process group -{pgid} must be completely reaped on Session drop"
+        );
+        assert!(
+            !pid_alive(grandchild_pid),
+            "background grandchild pid {grandchild_pid} must be dead on Session drop"
+        );
+        let kill_zero = std::process::Command::new("/bin/kill")
+            .args(["-0", &format!("-{pgid}")])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(
+            !kill_zero.success(),
+            "`kill -0 -{pgid}` must fail after Session drop"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn rtk_compress_filters_noise_and_preserves_all_critical_diagnostics() {
     // 1. Cargo test with early warning + 80 compiling/passing noise lines + E0631 + failed test + panic
@@ -519,14 +725,19 @@ impl Drop for Session {
 struct Cancel(Arc<Job>);
 impl Drop for Cancel {
     fn drop(&mut self) {
-        self.0.stop.store(true, Ordering::Release);
+        self.0.signal_stop();
+        self.0.wait_done(Duration::from_millis(600));
     }
 }
 impl Session {
     pub fn stop_all(&self) {
         self.closed.store(true, Ordering::Release);
-        for job in self.jobs.lock().unwrap().values() {
-            job.stop.store(true, Ordering::Release);
+        let jobs: Vec<Arc<Job>> = self.jobs.lock().unwrap().values().cloned().collect();
+        for job in &jobs {
+            job.signal_stop();
+        }
+        for job in &jobs {
+            job.wait_done(Duration::from_millis(600));
         }
     }
     pub async fn dispatch(&self, call: &Call) -> Result<String> {
@@ -566,6 +777,7 @@ impl Session {
             let call = call.clone();
             let (sender, receiver) = tokio::sync::oneshot::channel();
             if let Err(error) = std::thread::Builder::new().spawn(move || {
+                let _done_guard = JobDoneGuard(&job);
                 let result = execute(
                     &root,
                     &dir.path().join(&id),
@@ -604,7 +816,7 @@ impl Session {
                 .await?;
         }
         if call.name == "shell_kill" {
-            job.stop.store(true, Ordering::Release);
+            job.signal_stop();
         }
         Ok(job.result.lock().unwrap().clone().unwrap_or_else(running))
     }
@@ -640,11 +852,7 @@ fn execute(
     let cmd = call.arguments["command"].as_str().unwrap();
     let timeout = Duration::from_millis(call.arguments["timeout_ms"].as_u64().unwrap_or(30000));
     let mut process = Command::new("/bin/sh");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
+    crate::process_group::configure_process_group(&mut process);
     process
         .current_dir(root)
         .env_clear()
@@ -658,20 +866,27 @@ fn execute(
     process.args(["/usr/bin/sandbox-exec","-D"]).arg(format!("ROOT={}",root.to_str().context("non UTF8 root")?)).args(["-p",r#"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "ROOT")) (literal "/dev/null"))"#]);
     ensure!(!job.stop.load(Ordering::Acquire), "cancelled");
     let mut child = process.args(["/bin/sh", "-c", cmd]).spawn()?;
+    let pgid = child.id();
+    job.pgid.store(pgid, Ordering::Release);
     let started = Instant::now();
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
+            drop(child.stdin.take());
+            crate::process_group::reap_lingering_process_group(pgid, Duration::from_millis(50));
             break status;
         }
         timed_out = started.elapsed() >= timeout;
         if timed_out || job.stop.load(Ordering::Acquire) {
-            #[cfg(unix)]
-            if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
+            let terminated = crate::process_group::terminate_child_process_group(
+                &mut child,
+                crate::process_group::DEFAULT_GRACE_PERIOD,
+            );
             drop(child.stdin.take());
-            break child.wait()?;
+            break match terminated {
+                Some(status) => status,
+                None => child.wait()?,
+            };
         }
         std::thread::sleep(Duration::from_millis(8));
     };

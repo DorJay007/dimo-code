@@ -290,15 +290,12 @@ pub(crate) async fn run_verify_command(
     let root = policy.root_path().canonicalize()?;
     let cmd = cfg.command.clone();
     let timeout = cfg.timeout;
+    let revoked = policy.revoked_receiver();
     tokio::task::spawn_blocking(move || -> Result<VerifyOutcome> {
         let temp = tempfile::NamedTempFile::new()?;
         let output_file = temp.reopen()?;
         let mut process = Command::new("/bin/sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            process.process_group(0);
-        }
+        crate::process_group::configure_process_group(&mut process);
         process
             .current_dir(&root)
             .env("LANG", "en_US.UTF-8")
@@ -322,21 +319,44 @@ pub(crate) async fn run_verify_command(
         process.args(["-c", &cmd]);
 
         let mut child = process.spawn()?;
+        let pgid = child.id();
         let started = Instant::now();
         let mut timed_out = false;
         let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    crate::process_group::reap_lingering_process_group(
+                        pgid,
+                        Duration::from_millis(50),
+                    );
+                    break status;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = crate::process_group::terminate_child_process_group(
+                        &mut child,
+                        crate::process_group::DEFAULT_GRACE_PERIOD,
+                    );
+                    return Err(err.into());
+                }
+            }
+            if *revoked.borrow() {
+                let _ = crate::process_group::terminate_child_process_group(
+                    &mut child,
+                    crate::process_group::DEFAULT_GRACE_PERIOD,
+                );
+                anyhow::bail!("验证命令已取消");
             }
             if started.elapsed() >= timeout {
                 timed_out = true;
-                #[cfg(unix)]
-                if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-                    let _ =
-                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-                }
-                let _ = child.kill();
-                break child.wait()?;
+                let terminated = crate::process_group::terminate_child_process_group(
+                    &mut child,
+                    crate::process_group::DEFAULT_GRACE_PERIOD,
+                );
+                break match terminated {
+                    Some(status) => status,
+                    None => child.wait()?,
+                };
             }
             std::thread::sleep(Duration::from_millis(10));
         };
