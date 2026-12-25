@@ -7,29 +7,29 @@
     <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
   </p>
 
-  <p><strong>A Pure-Rust, Token-Conscious, Local-First Terminal Coding Agent CLI</strong></p>
+  <p><strong>Dimo Code — Pure-Rust AI Coding Agent CLI (BYOK · macOS/Linux/Windows Single Binary)</strong></p>
   <p>
-    Built for Bring-Your-Own-Key (BYOK) workflows — single standalone binary with zero Node.js or Python runtime,<br/>
-    workspace-wide <code>#![forbid(unsafe_code)]</code>, local code indexing, append-only prompt caching,<br/>
-    anti-degradation context governance, atomic multi-file transactions, and native headless <code>exec</code> mode.
+    Built for Bring-Your-Own-Key (BYOK) terminal workflows with zero Node.js or Python runtime,<br/>
+    workspace-wide <code>#![forbid(unsafe_code)]</code>, Local Tree-sitter Code Indexing, Append-Only Prompt Caching<br/>
+    (with DeepSeek Context Caching telemetry), pure-Rust stdio MCP Client, Atomic Cross-File Transactions, and native Headless Exec (<code>dimo-code exec</code>).
   </p>
 
   <p>
-    <a href="https://github.com/DorJay007/dimo-code"><img src="https://img.shields.io/badge/Author-DorJay007-2563EB?style=for-the-badge" alt="Author" /></a>
-    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Version-2.0.1-0F172A?style=for-the-badge" alt="Version 2.0.1" /></a>
-    <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Pure%20Rust-forbid(unsafe__code)-EA580C?style=for-the-badge" alt="Pure Rust" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/github/v/release/DorJay007/dimo-code?style=for-the-badge&color=0F172A&label=Release" alt="GitHub Release" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DorJay007/dimo-code/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" /></a>
+    <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Rust-Pure%20Rust%20%C2%B7%20forbid(unsafe__code)-EA580C?style=for-the-badge" alt="Pure Rust" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-4F46E5?style=for-the-badge" alt="MIT License" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-2563EB?style=for-the-badge" alt="macOS/Linux/Windows Single Binary" /></a>
   </p>
 </div>
 
 ### Key Highlights
 
-- **Pure-Rust Standalone Binary**: Workspace-wide `#![forbid(unsafe_code)]` with zero Node.js or Python runtime dependencies, fast startup, and consistent cross-platform behavior.
-- **Multi-Protocol BYOK Support**: Native adapters for `openai_responses`, `openai_compatible` (including DeepSeek Context Caching telemetry), `anthropic`, and `gemini_ai_studio`, plus primary / auxiliary / subagent model routing.
-- **Local Code Index & Symbol Graph**: Offline Tree-sitter AST parsing with hybrid BM25 + local vector search (`codebase-retrieval`) and 3-hop caller/import graphs (`code-graph`).
-- **Append-Only Multi-Turn Cache Engine**: Keeps request prefixes strictly append-only between compaction cycles with `PrefixDiffGuard`, stable `cache_session_id`, and a live two-round `doctor --cache` probe.
-- **Anti-Degradation Context Governance**: Pure-Rust local structural distillation (`<1ms`, no extra LLM calls by default), watermark batch compaction, deterministic tool-event-derived state fields, and milestone handoff capsules referencing archived outputs (`obs_<hash>`).
-- **Safe Edits & Native Headless Execution**: 4-tier permission model, atomic multi-file transactions (`/txn undo`, `--strict-syntax` pre-commit check), and PTY-free `dimo-code exec` JSONL automation.
+- **Pure-Rust AI Coding Agent CLI (macOS/Linux/Windows Single Binary)**: Workspace-wide `#![forbid(unsafe_code)]` with zero Node.js or Python runtime dependencies, fast startup, and consistent cross-platform behavior.
+- **Multi-Protocol BYOK Support & DeepSeek Context Caching**: Native adapters for `openai_responses`, `openai_compatible` (with automatic DeepSeek Context Caching telemetry), `anthropic`, and `gemini_ai_studio`, plus primary / auxiliary / subagent model routing.
+- **Local Tree-sitter Code Indexing & Symbol Graph**: Offline Tree-sitter AST parsing with hybrid BM25 + local vector search (`codebase-retrieval`) and 3-hop caller/import graphs (`code-graph`).
+- **Append-Only Prompt Caching & Context Governance**: Keeps request prefixes strictly append-only between compaction cycles with `PrefixDiffGuard`, stable `cache_session_id`, live `doctor --cache` probes, pure-Rust local structural distillation (`<1ms`, no extra LLM calls by default), watermark batch compaction, and milestone handoff capsules (`obs_<hash>`).
+- **Pure-Rust stdio MCP Client, Atomic Cross-File Transactions & Headless Exec**: Built-in stdio MCP Client with deterministic schema ordering, 4-tier permissions, Atomic Cross-File Transactions (`/txn undo`, `--strict-syntax` pre-commit check), and PTY-free Headless Exec (`dimo-code exec`) JSONL automation.
 
 ---
 
@@ -375,7 +375,7 @@ All subcommands accept the global flags `-C, --cwd <PATH>` and `--provider <ID>`
 The workspace consists of two `#![forbid(unsafe_code)]` Rust crates. `dimo-cli` depends unidirectionally on `dimo-core`, while `dimo-core` emits typed runtime events without coupling to any terminal UI:
 
 <p align="center">
-  <img src="./docs/assets/architecture-en.svg" alt="Dimo Code v2.0.0 Pure-Rust Modular Architecture" width="100%" />
+  <img src="./docs/assets/architecture-en.svg" alt="Dimo Code v2.0.1 Pure-Rust Modular Architecture" width="100%" />
 </p>
 
 ### 5.2 Context & Prompt Cache Lifecycle
@@ -407,12 +407,12 @@ On the per-turn hot path, tool outputs flow through **RTK rule filtering**, **pu
    - **Progressive Skills & Long-Term Memory**: Discovers `SKILL.md` skills and loads bodies on demand via `load_skill`; captures startup index snapshots once so system prefixes never mutate mid-session.
    - **Parallel Read-Only Exploration & Verification Loops**: Runs concurrent read-only `delegate_explore` subagents (with optional `--subagent-model`) alongside an explicit `Plan -> Execute -> Verify` state machine and configurable budget guardrails.
 
-### 5.3 Live Replay Benchmark (Dimo v2 vs Dimo 1.2.0)
+### 5.3 Live Replay Benchmark (Dimo Code v2 vs Dimo Code 1.2.0)
 
-Across a paired evaluation using the same model on 50 public polyglot tasks (Python / Go / Rust) plus 3 multi-turn cache stress tasks (**170 real upstream API requests**), the pure-Rust v2 engine improves prefix stability, multi-turn cache hit rates, token consumption, and local CLI overhead:
+Across a paired evaluation using the same model on 50 public polyglot tasks (Python / Go / Rust) plus 3 multi-turn cache stress tasks (**170 real upstream API requests**), the pure-Rust Dimo Code v2 engine improves prefix stability, multi-turn cache hit rates, token consumption, and local CLI overhead:
 
 <p align="center">
-  <img src="./docs/assets/benchmark-v2-en.svg" alt="Dimo v2 vs Dimo 1.2.0 Live Replay Benchmark Dashboard" width="100%" />
+  <img src="./docs/assets/benchmark-v2-en.svg" alt="Dimo Code v2 vs Dimo Code 1.2.0 Live Replay Benchmark Dashboard" width="100%" />
 </p>
 
 ---

@@ -7,29 +7,29 @@
     <a href="./README.md">English</a> · <strong>简体中文</strong>
   </p>
 
-  <p><strong>纯 Rust 原生、省 Token、本地优先的终端编程助手 CLI</strong></p>
+  <p><strong>Dimo Code — 纯 Rust AI 编程助手 CLI（Pure-Rust AI Coding Agent CLI · BYOK · macOS/Linux/Windows Single Binary）</strong></p>
   <p>
-    面向自带 API Key（BYOK）开发流打造 —— 单二进制开箱即用，无 Node.js / Python 运行时依赖，<br/>
-    全仓 <code>#![forbid(unsafe_code)]</code>，内置本地代码索引、Append-Only 多轮缓存引擎、防降智上下文治理、<br/>
-    跨文件原子事务与原生无头 <code>exec</code> 模式。
+    面向自带 API Key（BYOK）开发流打造的终端编程助手 —— 单二进制开箱即用，无 Node.js / Python 运行时依赖，<br/>
+    全仓 <code>#![forbid(unsafe_code)]</code>，内置本地 Tree-sitter 代码索引（Local Tree-sitter Code Indexing）、Append-Only Prompt Caching<br/>
+    （含 DeepSeek Context Caching 遥测）、纯 Rust stdio MCP Client、跨文件原子事务（Atomic Cross-File Transactions）与原生无头 Headless Exec（<code>dimo-code exec</code>）。
   </p>
 
   <p>
-    <a href="https://github.com/DorJay007/dimo-code"><img src="https://img.shields.io/badge/Author-DorJay007-2563EB?style=for-the-badge" alt="Author" /></a>
-    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Version-2.0.1-0F172A?style=for-the-badge" alt="Version 2.0.1" /></a>
-    <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Pure%20Rust-forbid(unsafe__code)-EA580C?style=for-the-badge" alt="Pure Rust" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/github/v/release/DorJay007/dimo-code?style=for-the-badge&color=0F172A&label=Release" alt="GitHub Release" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DorJay007/dimo-code/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" /></a>
+    <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Rust-Pure%20Rust%20%C2%B7%20forbid(unsafe__code)-EA580C?style=for-the-badge" alt="Pure Rust" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-4F46E5?style=for-the-badge" alt="MIT License" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-2563EB?style=for-the-badge" alt="macOS/Linux/Windows Single Binary" /></a>
   </p>
 </div>
 
 ### 核心亮点
 
-- **纯 Rust 单二进制**：全仓启用 `#![forbid(unsafe_code)]`，无 Node.js / Python 运行时依赖，启动轻量、跨平台一致。
-- **BYOK 多协议适配**：原生支持 `openai_responses`、`openai_compatible`（含 DeepSeek Context Caching 遥测）、`anthropic`、`gemini_ai_studio`，支持主模型 / 辅助模型 / 子代理三角色路由。
-- **本地代码索引与符号图谱**：离线 Tree-sitter AST + BM25 与本地向量混合检索（`codebase-retrieval`）及三跳调用/导入图谱（`code-graph`）。
-- **Append-Only 多轮缓存引擎**：两次冷凝间保持前缀只追加不抖动，内置 `PrefixDiffGuard`、稳定 `cache_session_id` 与 `doctor --cache` 双轮实测探针。
-- **防降智上下文治理**：纯 Rust 本地结构蒸馏（`<1ms`，默认不触发额外 LLM 请求）、批量水位冷凝、工具事件确定性派生字段与携带归档指针 `obs_<hash>` 的里程碑交接胶囊。
-- **安全落盘与原生无头执行**：四档权限分级、跨文件原子事务（支持 `/txn undo` 与 `--strict-syntax` 预提交校验）、原生无头 `dimo-code exec` JSONL 流水线模式。
+- **Pure-Rust AI Coding Agent CLI（macOS/Linux/Windows Single Binary）**：全仓启用 `#![forbid(unsafe_code)]`，无 Node.js / Python 运行时依赖，单文件分发、启动轻量、跨平台一致。
+- **多协议 BYOK 与 DeepSeek Context Caching**：原生支持 `openai_responses`、`openai_compatible`（含 DeepSeek Context Caching 缓存命中遥测）、`anthropic`、`gemini_ai_studio`，支持主模型 / 辅助模型 / 子代理三角色路由。
+- **本地 Tree-sitter 代码索引（Local Tree-sitter Code Indexing）**：离线 Tree-sitter AST 解析、BM25 与本地向量混合检索（`codebase-retrieval`）及三跳调用/导入符号图谱（`code-graph`）。
+- **Append-Only Prompt Caching 与防降智上下文治理**：两次冷凝间严格保持前缀只追加不抖动（`PrefixDiffGuard` + 稳定 `cache_session_id` + `doctor --cache` 探针），结合纯 Rust 本地结构蒸馏（`<1ms`，默认零额外 LLM 请求）、批量水位冷凝与归档指针（`obs_<hash>`）里程碑交接胶囊。
+- **纯 Rust stdio MCP Client、跨文件原子事务与原生 Headless Exec**：内置确定性 Schema 排序的 stdio MCP Client、四档权限分级、Atomic Cross-File Transactions（`/txn undo`、`--strict-syntax` 预提交校验）与无 PTY 的 `dimo-code exec` JSONL 流水线模式。
 
 ---
 
@@ -375,7 +375,7 @@ dimo-code exec --continue \
 整个项目由两个零 `unsafe`（`#![forbid(unsafe_code)]`）的 Rust Crate 构成，`dimo-cli` 单向依赖 `dimo-core`，核心引擎通过类型化事件回调输出，与终端界面彻底解耦：
 
 <p align="center">
-  <img src="./docs/assets/architecture-zh.svg" alt="Dimo Code v2.0.0 纯 Rust 模块化架构图" width="100%" />
+  <img src="./docs/assets/architecture-zh.svg" alt="Dimo Code v2.0.1 纯 Rust 模块化架构图" width="100%" />
 </p>
 
 ### 5.2 上下文与缓存生命周期
@@ -407,12 +407,12 @@ dimo-code exec --continue \
    - **渐进式技能与长期记忆**：按需通过 `load_skill` 加载 `SKILL.md` 技能说明，仅在启动时注入轻量目录索引与记忆快照，避免会话中途改写系统前缀。
    - **并行只读探索与工作流闭环**：支持 `delegate_explore` 并发只读探索（可独立配置 `--subagent-model`），并内置 `Plan -> Execute -> Verify` 状态机与预算护栏。
 
-### 5.3 Dimo v2 vs Dimo 1.2.0 实测数据
+### 5.3 Dimo Code v2 vs Dimo Code 1.2.0 实测数据
 
-在同模型、同 50 题公开多语言基准（Python / Go / Rust）与 3 题多轮缓存压测（合计 **170 次真实上游请求**）的配对复测中，纯 Rust v2 引擎在前缀一致性、多轮缓存命中率、Token 消耗与本地开销上均取得显著改善：
+在同模型、同 50 题公开多语言基准（Python / Go / Rust）与 3 题多轮缓存压测（合计 **170 次真实上游请求**）的配对复测中，纯 Rust Dimo Code v2 引擎在前缀一致性、多轮缓存命中率、Token 消耗与本地开销上均取得显著改善：
 
 <p align="center">
-  <img src="./docs/assets/benchmark-v2-zh.svg" alt="Dimo v2 vs Dimo 1.2.0 真实复测数据看板" width="100%" />
+  <img src="./docs/assets/benchmark-v2-zh.svg" alt="Dimo Code v2 vs Dimo Code 1.2.0 真实复测数据看板" width="100%" />
 </p>
 
 ---
