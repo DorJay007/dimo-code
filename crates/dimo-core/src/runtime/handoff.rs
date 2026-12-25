@@ -37,8 +37,8 @@ impl HandoffCapsule {
             .constraint_ledger()
             .active()
             .into_iter()
-            .cloned()
             .take(12)
+            .cloned()
             .collect();
         let remaining_steps: Vec<PlanStep> = wf
             .plan

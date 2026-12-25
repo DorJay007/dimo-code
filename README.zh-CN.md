@@ -16,7 +16,7 @@
 
   <p>
     <a href="https://github.com/DorJay007/dimo-code"><img src="https://img.shields.io/badge/Author-DorJay007-2563EB?style=for-the-badge" alt="Author" /></a>
-    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Version-2.0.0-0F172A?style=for-the-badge" alt="Version 2.0.0" /></a>
+    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Version-2.0.1-0F172A?style=for-the-badge" alt="Version 2.0.1" /></a>
     <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Pure%20Rust-forbid(unsafe__code)-EA580C?style=for-the-badge" alt="Pure Rust" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-4F46E5?style=for-the-badge" alt="MIT License" /></a>
   </p>
@@ -80,7 +80,7 @@ cargo install --git https://github.com/DorJay007/dimo-code --bin dimo-code
 
 ```sh
 # macOS / Linux：指定版本安装
-curl -fsSL https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.sh | sh -s -- --version v2.0.0
+curl -fsSL https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.sh | sh -s -- --version v2.0.1
 
 # macOS / Linux：自定义安装目录（默认 ~/.local/bin）
 curl -fsSL https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.sh | sh -s -- --dir /usr/local/bin
@@ -91,7 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.sh
 
 ```powershell
 # Windows PowerShell：指定版本或自定义目录安装
-$env:DIMO_VERSION = "v2.0.0"; irm https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.ps1 | iex
+$env:DIMO_VERSION = "v2.0.1"; irm https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.ps1 | iex
 $env:DIMO_INSTALL_DIR = "C:\tools\dimo-code"; irm https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.ps1 | iex
 
 # Windows PowerShell：干净卸载（自动清理用户级 PATH）

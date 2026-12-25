@@ -2311,16 +2311,11 @@ fn probe_tty_alive() -> bool {
                         // Readable fd with 0 bytes available indicates EOF on a closed PTY/pipe.
                         Ok(0) => return false,
                         Ok(_) => return true,
-                        Err(err)
-                            if matches!(
-                                err,
-                                Errno::IO
-                                    | Errno::BADF
-                                    | Errno::NXIO
-                                    | Errno::NOTTY
-                                    | Errno::PIPE
-                            ) =>
-                        {
+                        Err(Errno::IO
+                        | Errno::BADF
+                        | Errno::NXIO
+                        | Errno::NOTTY
+                        | Errno::PIPE) => {
                             return false;
                         }
                         Err(_) => return true,
