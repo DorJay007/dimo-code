@@ -38,9 +38,13 @@ pub struct Provider {
     #[serde(skip)]
     pub(crate) client: std::sync::OnceLock<reqwest::Client>,
     #[serde(default)]
+    pub(crate) connect_timeout_ms: Option<u64>,
+    #[serde(default)]
     pub(crate) stream_idle_ms: Option<u64>,
     #[serde(default)]
     pub(crate) first_response_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_retries: Option<u32>,
     pub id: String,
     #[serde(rename = "type")]
     pub protocol: Protocol,
@@ -172,7 +176,32 @@ impl Config {
             "" => paths().ok().map(|(home, _)| home.join("usage.jsonl")),
             path => Some(PathBuf::from(path)),
         };
+        let connect_timeout_env = var("DIMO_CODE_CONNECT_TIMEOUT_MS")
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms >= 100);
+        let first_response_env = var("DIMO_CODE_FIRST_RESPONSE_MS")
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms >= 100);
+        let stream_idle_env = var("DIMO_CODE_STREAM_IDLE_MS")
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms >= 100);
+        let max_retries_env = var("DIMO_CODE_MAX_RETRIES").parse::<u32>().ok();
         for p in &mut c.providers {
+            if p.connect_timeout_ms.is_none() {
+                p.connect_timeout_ms = connect_timeout_env;
+            }
+            if p.first_response_ms.is_none() {
+                p.first_response_ms = first_response_env;
+            }
+            if p.stream_idle_ms.is_none() {
+                p.stream_idle_ms = stream_idle_env;
+            }
+            if p.max_retries.is_none() {
+                p.max_retries = max_retries_env;
+            }
             if p.aux_model.is_none() {
                 p.aux_model = c.aux_model.clone();
             }

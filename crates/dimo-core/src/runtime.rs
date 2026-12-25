@@ -1970,8 +1970,7 @@ impl Provider {
     ) -> Result<Vec<Call>> {
         let mut attempt = Attempt::new(bytes);
         let res = self.headers(request, turn, &mut attempt, kind).await?;
-        let idle =
-            Duration::from_millis(self.stream_idle_ms.unwrap_or(90000).max(1)).min(turn.timeout);
+        let idle = self.effective_stream_idle(turn.timeout);
         let mut last_usage = None;
         let mut consumer_failed = false;
         let result = self

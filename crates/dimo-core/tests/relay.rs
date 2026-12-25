@@ -245,7 +245,11 @@ async fn long_document_tool_roundtrip_stage_and_disconnect() {
         );
         assert!(run.diagnostics.iter().any(|event|matches!(&event.detail,Detail::ToolState{call_id,state:"completed",local_cache_hit:true,truncated:true,next_offset:Some(_),..} if call_id=="read-2")));
     }
-    let run = relay(vec![(200, &read), (0, "")], json!({"testProject":true})).await;
+    let run = relay(
+        vec![(200, &read), (0, "")],
+        json!({"testProject":true,"maxRetries":0}),
+    )
+    .await;
     let error = run.result.unwrap_err();
     let failure = error.downcast_ref::<RequestError>().unwrap();
     assert_eq!((failure.step, failure.stage), (2, "send"));
@@ -334,9 +338,10 @@ async fn retry_budget_not_multiplied_and_partial_sse_never_replayed() {
 
 #[tokio::test]
 async fn dropped_before_headers_does_not_replay_post() {
-    let run = relay(vec![(0, "")], json!({})).await;
+    let run = relay(vec![(0, "")], json!({"maxRetries": 0})).await;
     assert_eq!(run.failure().stage, "send");
-    assert!(!run.failure().retryable);
+    assert_eq!(run.failure().code, "earlyEof");
+    assert_eq!(run.failure().attempt, 1);
     assert_eq!(
         run.failure().request_bytes,
         run.requests[0].to_string().len()
@@ -352,8 +357,12 @@ async fn invalid_header_is_build_error() {
 #[tokio::test]
 async fn distinct_first_response_and_idle_timeout() {
     for (status, config, expected) in [
-        (1, json!({"firstResponseMs":60}), "firstResponseTimeout"),
-        (200, json!({"streamIdleMs":60}), "idleTimeout"),
+        (
+            1,
+            json!({"firstResponseMs": 60, "maxRetries": 0}),
+            "firstResponseTimeout",
+        ),
+        (200, json!({"streamIdleMs": 60}), "idleTimeout"),
     ] {
         let run = relay(vec![(status, "idle")], config).await;
         assert_eq!(run.failure().code, expected);
@@ -2876,4 +2885,324 @@ async fn openai_cache_retention_http_400_sticky_downgrade_and_deepseek_cache_tel
     assert_eq!(observed_usage.cached_tokens, 1600);
     assert_eq!(observed_usage.cache_miss_tokens, Some(400));
     assert_eq!(observed_usage.output_tokens, 45);
+}
+
+enum MockTransportAction {
+    HalfOpenHang,
+    ImmediateEof,
+    HttpStatus(u16, String),
+}
+
+fn spawn_raw_transport_server(
+    actions: Vec<MockTransportAction>,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Vec<Vec<u8>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut raw_requests = Vec::new();
+        let mut held_half_open = Vec::new();
+        for action in actions {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((s, _)) = listener.accept() {
+                    break s;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mock transport server timed out waiting for connection"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = len.trim().parse().unwrap();
+                }
+            }
+            let mut req = vec![0u8; size];
+            reader.read_exact(&mut req).unwrap();
+            raw_requests.push(req);
+            drop(reader);
+            match action {
+                MockTransportAction::HalfOpenHang => {
+                    // Hold socket open without writing headers while accept loop proceeds.
+                    held_half_open.push(stream);
+                }
+                MockTransportAction::ImmediateEof => {
+                    drop(stream);
+                }
+                MockTransportAction::HttpStatus(status, body) => {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} mock\r\nConnection: close\r\nx-request-id: req-transport\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        }
+        // Keep half-open sockets alive briefly so client sees true timeout, not premature EOF.
+        if !held_half_open.is_empty() {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        raw_requests
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn half_open_first_response_timeout_retries_and_succeeds() {
+    let (addr, server) = spawn_raw_transport_server(vec![
+        MockTransportAction::HalfOpenHang,
+        MockTransportAction::HttpStatus(200, COMPLETE.to_owned()),
+    ]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr}"),
+        "firstResponseMs": 80
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    let msgs = vec![json!({"role": "user", "content": "ping"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 32_000,
+        policy: &policy,
+        max_turns: 3,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let diags = Arc::new(Mutex::new(Vec::new()));
+    let diags_cb = diags.clone();
+    let started = std::time::Instant::now();
+    let result = runtime::run_observed(
+        &provider,
+        turn,
+        |_| Ok(()),
+        Some(Arc::new(move |d| diags_cb.lock().unwrap().push(d))),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(result.last().unwrap()["content"], "ok");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "half-open retry took too long: {elapsed:?}"
+    );
+    let raw_requests = server.join().unwrap();
+    assert_eq!(raw_requests.len(), 2);
+    assert_eq!(
+        raw_requests[0], raw_requests[1],
+        "retried request must be byte-identical"
+    );
+    let recorded = diags.lock().unwrap();
+    assert!(recorded.iter().any(|d| {
+        d.attempt == 1
+            && matches!(
+                d.detail,
+                Detail::Retry {
+                    reason: "firstResponseTimeout",
+                    ..
+                }
+            )
+    }));
+}
+
+#[tokio::test]
+async fn early_eof_and_http_502_retry_with_byte_exact_prefix() {
+    // Part A: Multi-turn tool call where Turn 2 suffers ImmediateEof -> HTTP 502 -> 200 OK,
+    // verifying bounded 2-retry recovery, 100% byte-identical retries, and Append-Only prefix.
+    let tool_frame = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {"input_tokens": 200, "input_tokens_details": {"cached_tokens": 0}},
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_r1",
+                    "name": "read",
+                    "arguments": "{\"path\":\"note.txt\"}"
+                }]
+            }
+        })
+    );
+    let (addr, server) = spawn_raw_transport_server(vec![
+        MockTransportAction::HttpStatus(200, tool_frame),
+        MockTransportAction::ImmediateEof,
+        MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+        MockTransportAction::HttpStatus(200, COMPLETE.to_owned()),
+    ]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note.txt"), "hello resilience\n").unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &["note.txt".to_owned()]).unwrap();
+    policy.set_cache_session_id("sess-resilience");
+    policy.set_freeze_tools(true);
+    let msgs = vec![json!({"role": "user", "content": "read note.txt"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 32_000,
+        policy: &policy,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let diags = Arc::new(Mutex::new(Vec::new()));
+    let diags_cb = diags.clone();
+    let result = runtime::run_observed(
+        &provider,
+        turn,
+        |_| Ok(()),
+        Some(Arc::new(move |d| diags_cb.lock().unwrap().push(d))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.last().unwrap()["content"], "ok");
+
+    let raw_requests = server.join().unwrap();
+    assert_eq!(raw_requests.len(), 4);
+    // Turn 2's three attempts (initial + EOF retry + 502 retry) must be 100% byte-identical.
+    assert_eq!(raw_requests[1], raw_requests[2]);
+    assert_eq!(raw_requests[2], raw_requests[3]);
+    // Turn 2 must strictly extend Turn 1's Append-Only prefix with identical tools & cache key.
+    let req1: Value = serde_json::from_slice(&raw_requests[0]).unwrap();
+    let req2: Value = serde_json::from_slice(&raw_requests[3]).unwrap();
+    assert_eq!(req1["prompt_cache_key"], req2["prompt_cache_key"]);
+    assert_eq!(req1["tools"], req2["tools"]);
+    let in1 = req1["input"].as_array().unwrap();
+    let in2 = req2["input"].as_array().unwrap();
+    assert!(in2.len() > in1.len());
+    assert_eq!(&in2[..in1.len()], in1.as_slice());
+
+    let recorded = diags.lock().unwrap();
+    let retry_reasons: Vec<&str> = recorded
+        .iter()
+        .filter_map(|d| match d.detail {
+            Detail::Retry { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retry_reasons, vec!["earlyEof", "httpStatus"]);
+}
+
+#[tokio::test]
+async fn persistent_transport_and_gateway_failures_exhaust_retries_cleanly() {
+    // 1. Persistent half-open hang exhausts default 2 retries (3 attempts) quickly.
+    {
+        let (addr, server) = spawn_raw_transport_server(vec![
+            MockTransportAction::HalfOpenHang,
+            MockTransportAction::HalfOpenHang,
+            MockTransportAction::HalfOpenHang,
+        ]);
+        let provider: Provider = serde_json::from_value(json!({
+            "id": "mock",
+            "type": "openai_responses",
+            "apiKey": "SECRET",
+            "baseUrl": format!("http://{addr}"),
+            "firstResponseMs": 60
+        }))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+        let msgs = vec![json!({"role": "user", "content": "hang"})];
+        let turn = Turn {
+            budget: Default::default(),
+            context_window: 32_000,
+            policy: &policy,
+            max_turns: 2,
+            model: "gpt-6.3-astra",
+            system: "sys",
+            thinking: "off",
+            messages: &msgs,
+            timeout: Duration::from_secs(5),
+        };
+        let diags = Arc::new(Mutex::new(Vec::new()));
+        let diags_cb = diags.clone();
+        let err = runtime::run_observed(
+            &provider,
+            turn,
+            |_| Ok(()),
+            Some(Arc::new(move |d| diags_cb.lock().unwrap().push(d))),
+        )
+        .await
+        .unwrap_err();
+        let req_err = err.downcast_ref::<RequestError>().unwrap();
+        assert_eq!(req_err.code, "firstResponseTimeout");
+        assert_eq!(req_err.attempt, 3);
+        let retries = diags
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| matches!(d.detail, Detail::Retry { .. }))
+            .count();
+        assert_eq!(retries, 2);
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    // 2. Persistent HTTP 502 exhausts default 2 retries (3 attempts) and surfaces clear status=502.
+    {
+        let (addr, server) = spawn_raw_transport_server(vec![
+            MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+            MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+            MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+        ]);
+        let provider: Provider = serde_json::from_value(json!({
+            "id": "mock",
+            "type": "openai_responses",
+            "apiKey": "SECRET",
+            "baseUrl": format!("http://{addr}")
+        }))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+        let msgs = vec![json!({"role": "user", "content": "502"})];
+        let turn = Turn {
+            budget: Default::default(),
+            context_window: 32_000,
+            policy: &policy,
+            max_turns: 2,
+            model: "gpt-6.3-astra",
+            system: "sys",
+            thinking: "off",
+            messages: &msgs,
+            timeout: Duration::from_secs(5),
+        };
+        let err = runtime::run(&provider, turn, |_| Ok(())).await.unwrap_err();
+        let req_err = err.downcast_ref::<RequestError>().unwrap();
+        assert_eq!(req_err.status, Some(502));
+        assert_eq!(req_err.code, "httpStatus");
+        assert_eq!(req_err.attempt, 3);
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
 }
