@@ -345,7 +345,9 @@ struct App {
     pending_attachments: Vec<ImageAttachment>,
     usage: Usage,
     last_http_usage: Option<Usage>,
+    turn_http_usage_recorded: bool,
     session_usage: Usage,
+    obs_store: Option<Arc<runtime::ObservationStore>>,
     usage_log_unavailable: bool,
     context: runtime::ContextStats,
     budget: runtime::InputBudget,
@@ -390,7 +392,9 @@ impl Default for App {
             pending_attachments: Vec::new(),
             usage: Usage::default(),
             last_http_usage: None,
+            turn_http_usage_recorded: false,
             session_usage: Usage::default(),
+            obs_store: None,
             usage_log_unavailable: false,
             context: runtime::ContextStats::default(),
             budget: runtime::InputBudget::default(),
@@ -631,6 +635,17 @@ impl App {
                 self.telemetry
                     .record_loop_guard_interception(estimated_tokens_saved);
             }
+            runtime::ExtendedDiagnostic::Stage1Compacted { .. } => {
+                self.telemetry.mark_compaction_rebuild();
+            }
+            runtime::ExtendedDiagnostic::IngressDistilled {
+                raw_bytes,
+                distilled_bytes,
+                ..
+            } => {
+                self.telemetry
+                    .record_ingress_distillation(raw_bytes as u64, distilled_bytes as u64);
+            }
             runtime::ExtendedDiagnostic::PrefixDrift(drift) => {
                 self.notify(format!(
                     "⚠ PrefixDrift at step {} ({})",
@@ -719,6 +734,7 @@ impl App {
                 self.telemetry
                     .record_usage(diag.step.max(self.current_step).max(1), diag.summary, &model_name, usage);
                 if !diag.summary {
+                    self.turn_http_usage_recorded = true;
                     self.last_http_usage = Some(usage);
                 }
             }
@@ -1672,6 +1688,7 @@ impl App {
             runtime::Event::Usage(usage) => self.usage = usage,
             runtime::Event::Summarizing => self.phase = "当前模型整理历史摘要 · 可能计费".into(),
             runtime::Event::Checkpoint(.., usage) => {
+                self.telemetry.mark_compaction_rebuild();
                 let model_name = self
                     .aux_model
                     .as_ref()
@@ -1930,10 +1947,31 @@ impl App {
         messages: &[Value],
         signals: &mut ShutdownSignals,
     ) -> Result<Option<Vec<Value>>> {
+        self.turn_http_usage_recorded = false;
         let (mut policy, mut system) = chat.prepare()?;
         if !self.cache_session_id.is_empty() {
             policy.set_cache_session_id(self.cache_session_id.clone());
         }
+        let context_window = chat.context_window();
+        let context_profile = chat
+            .args
+            .context_profile
+            .as_deref()
+            .and_then(runtime::ContextProfile::parse)
+            .unwrap_or_default();
+        let soft_cap = runtime::resolve_context_soft_cap_tokens(
+            chat.args.context_soft_cap.or(chat.cfg.context_soft_cap),
+            context_profile,
+            context_window,
+        );
+        policy.set_context_soft_cap(Some(soft_cap));
+        policy.set_cache_retention(
+            chat.provider
+                .cache_retention
+                .clone()
+                .or_else(|| chat.cfg.cache_retention.clone()),
+        );
+        policy.set_freeze_tools(true);
 
         // Wire ExtendedDiagnostic observer (ShellGain / Cache) BEFORE enabling Shell
         let (ext_tx, ext_rx) = mpsc::channel::<runtime::ExtendedDiagnostic>();
@@ -2054,6 +2092,32 @@ impl App {
             if shell_eligible && policy.enable_shell().is_ok() {
                 system.push_str("\nWhen verification or build commands are needed, call run_shell alone (never batch with other tools); use output_slice on returned handles to inspect full output lines.");
             }
+        }
+        if policy.enabled() {
+            let obs_store = self
+                .obs_store
+                .get_or_insert_with(|| {
+                    if chat.args.no_session {
+                        Arc::new(runtime::ObservationStore::new_memory())
+                    } else {
+                        let obs_dir_id = if !self.cache_session_id.is_empty() {
+                            self.cache_session_id.clone()
+                        } else {
+                            new_id()
+                        };
+                        Arc::new(runtime::ObservationStore::new_persistent(
+                            chat.home.join("observations").join(obs_dir_id),
+                        ))
+                    }
+                })
+                .clone();
+            policy.enable_observation_store(obs_store);
+            policy.set_ingress_config(runtime::IngressConfig {
+                enabled: true,
+                threshold_bytes: runtime::DEFAULT_INGRESS_THRESHOLD_BYTES,
+                file_read_threshold_bytes: runtime::DEFAULT_FILE_READ_THRESHOLD_BYTES,
+                distill_aux: false,
+            });
         }
         let mut turn = chat.turn(&policy, &system, messages);
         turn.budget = self.budget;
@@ -2717,12 +2781,17 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
                     app.last_assistant_reply = last_reply.to_owned();
                 }
                 app.accumulate_session_usage(app.usage);
-                app.telemetry.record_usage(
-                    app.current_step.max(1),
-                    false,
-                    chat.model,
-                    app.usage,
-                );
+                // Per-HTTP usage rows are already recorded individually via DiagDetail::Usage.
+                // Only fall back to recording app.usage when no per-HTTP observation arrived
+                // (never append a bogus cumulative turn-sum row like #24 = 768.5k!).
+                if !app.turn_http_usage_recorded {
+                    app.telemetry.record_usage(
+                        app.current_step.max(1),
+                        false,
+                        chat.model,
+                        app.usage,
+                    );
+                }
                 if let Some(header_idx) = app.assistant_header.take() {
                     let usage_brief = view::format_usage_brief(&app.usage);
                     let meta = if usage_brief.is_empty() {
@@ -3502,6 +3571,49 @@ mod tests {
             terminal.draw(|frame| app.draw(frame, chat))?;
             let rendered_err = screen(terminal).join("\n");
             assert!(rendered_err.contains("1项异常"), "genuine recoverableError must show 1项异常: {rendered_err}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn per_http_usage_recording_does_not_append_cumulative_turn_sum_row() -> Result<()> {
+        with_screen(|app, _chat, _terminal| {
+            app.current_model = "gpt-6.3-astra".into();
+            app.turn_http_usage_recorded = false;
+            // Simulate 3 individual HTTP requests inside one turn via DiagDetail::Usage
+            for (step, inp, cached) in [(1, 10_000, 0), (2, 12_000, 9_500), (3, 14_000, 11_500)] {
+                app.handle_diagnostic(Diagnostic {
+                    version: 1,
+                    step,
+                    attempt: 1,
+                    summary: false,
+                    detail: DiagDetail::Usage {
+                        usage: Usage {
+                            input_tokens: inp,
+                            cached_tokens: cached,
+                            cache_reported: true,
+                            output_tokens: 200,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+            // Turn-level Event::Usage carries the cumulative sum (36_000)
+            app.update(runtime::Event::Usage(Usage {
+                input_tokens: 36_000,
+                cached_tokens: 21_000,
+                cache_reported: true,
+                output_tokens: 600,
+                ..Default::default()
+            }));
+            assert!(app.turn_http_usage_recorded);
+            if !app.turn_http_usage_recorded {
+                app.telemetry.record_usage(3, false, "gpt-6.3-astra", app.usage);
+            }
+            // Must have exactly 3 per-HTTP rows — NO bogus 4th row with 36_000 cumulative sum!
+            assert_eq!(app.telemetry.turns.len(), 3);
+            assert_eq!(app.telemetry.turns.last().unwrap().usage.input_tokens, 14_000);
+            assert_eq!(app.last_http_usage.unwrap().input_tokens, 14_000);
             Ok(())
         })
     }

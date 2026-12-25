@@ -118,15 +118,35 @@ impl ObservationStore {
     }
 
     pub fn read_slice(&self, id: &str, offset: usize, limit: usize) -> Result<Value> {
-        ensure!(offset >= 1 && (1..=2000).contains(&limit), "行范围参数无效");
+        self.read_filtered(id, offset, limit, None, None)
+    }
+
+    pub fn read_filtered(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        line_range: Option<(usize, usize)>,
+        pattern: Option<&str>,
+    ) -> Result<Value> {
+        let (start_line, end_line) = if let Some((start, end)) = line_range {
+            ensure!(
+                start >= 1 && end >= start && end.saturating_sub(start) < 20_000,
+                "line_range 参数无效"
+            );
+            (start, Some(end))
+        } else {
+            ensure!(offset >= 1 && (1..=2000).contains(&limit), "行范围参数无效");
+            (offset, None)
+        };
         let raw = self.get_raw(id)?;
         let total_bytes = raw.len();
         let all_lines: Vec<&str> = raw.lines().collect();
         let total_lines = all_lines.len();
-        if total_lines == 0 || offset > total_lines {
+        if total_lines == 0 || start_line > total_lines {
             return Ok(json!({
                 "id": id,
-                "offset": offset,
+                "offset": start_line,
                 "linesReturned": 0,
                 "totalLines": total_lines,
                 "totalBytes": total_bytes,
@@ -134,11 +154,59 @@ impl ObservationStore {
                 "text": ""
             }));
         }
+
+        let effective_end = end_line.map_or(total_lines, |e| e.min(total_lines));
+        let compiled_regex = pattern
+            .filter(|p| !p.is_empty())
+            .and_then(|p| {
+                regex::RegexBuilder::new(p)
+                    .case_insensitive(true)
+                    .size_limit(64 * 1024)
+                    .build()
+                    .ok()
+            });
+        let needle_lower = pattern
+            .filter(|p| !p.is_empty() && compiled_regex.is_none())
+            .map(|p| p.to_ascii_lowercase());
+        let has_pattern = pattern.is_some_and(|p| !p.is_empty());
+
         let mut text = String::new();
         let mut returned = 0usize;
-        for (idx, line) in all_lines.iter().enumerate().skip(offset - 1).take(limit) {
+        let mut matched_lines = 0usize;
+        let mut last_scanned = start_line - 1;
+        let mut hit_cap = false;
+
+        for (idx, line) in all_lines
+            .iter()
+            .enumerate()
+            .take(effective_end)
+            .skip(start_line - 1)
+        {
+            if has_pattern {
+                let matched = if let Some(ref re) = compiled_regex {
+                    re.is_match(line)
+                } else if let Some(ref lower) = needle_lower {
+                    line.to_ascii_lowercase().contains(lower)
+                } else {
+                    true
+                };
+                if !matched {
+                    last_scanned = idx + 1;
+                    continue;
+                }
+                matched_lines += 1;
+            }
+            if !has_pattern && end_line.is_none() && returned >= limit {
+                hit_cap = true;
+                break;
+            }
+            if has_pattern && returned >= limit {
+                hit_cap = true;
+                break;
+            }
             let formatted = format!("{}| {}\n", idx + 1, line);
             if !text.is_empty() && text.len() + formatted.len() > MAX_SLICE_BYTES {
+                hit_cap = true;
                 break;
             }
             if formatted.len() > MAX_SLICE_BYTES {
@@ -146,22 +214,36 @@ impl ObservationStore {
                 text.push_str(&formatted[..cut]);
                 text.push_str("\n[truncated]\n");
                 returned += 1;
+                last_scanned = idx + 1;
+                hit_cap = true;
                 break;
             }
             text.push_str(&formatted);
             returned += 1;
+            last_scanned = idx + 1;
         }
-        let next_line = offset + returned;
-        let next_offset = (next_line <= total_lines).then_some(next_line);
-        Ok(json!({
+
+        let next_line = last_scanned + 1;
+        let next_offset = ((hit_cap && next_line <= effective_end)
+            || (end_line.is_none() && next_line <= total_lines))
+        .then_some(next_line);
+        let mut out = json!({
             "id": id,
-            "offset": offset,
+            "offset": start_line,
             "linesReturned": returned,
             "totalLines": total_lines,
             "totalBytes": total_bytes,
             "nextOffset": next_offset,
             "text": text
-        }))
+        });
+        if let Some((s, e)) = line_range {
+            out["lineRange"] = json!([s, e]);
+        }
+        if let Some(pat) = pattern.filter(|p| !p.is_empty()) {
+            out["pattern"] = json!(pat);
+            out["matchedLines"] = json!(matched_lines);
+        }
+        Ok(out)
     }
 
     pub fn len(&self) -> usize {
@@ -199,7 +281,7 @@ pub fn is_valid_obs_id(id: &str) -> bool {
 pub(crate) fn schema() -> Value {
     json!({
         "name": READ_OBSERVATION_TOOL,
-        "description": "Losslessly read back a masked or offloaded tool observation by its obs_<hash> handle. Lines are 1-indexed.",
+        "description": "Losslessly read back a masked or offloaded tool observation by its obs_<hash> handle. Supports 1-indexed offset/limit, inclusive line_range [start, end], and regex/substring pattern filtering.",
         "parameters": {
             "type": "object",
             "additionalProperties": false,
@@ -207,7 +289,14 @@ pub(crate) fn schema() -> Value {
             "properties": {
                 "id": {"type": "string", "minLength": 12, "maxLength": 72},
                 "offset": {"type": "integer", "minimum": 1},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "line_range": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {"type": "integer", "minimum": 1}
+                },
+                "pattern": {"type": "string", "minLength": 1, "maxLength": 256}
             }
         }
     })
@@ -220,7 +309,7 @@ pub(crate) fn validate(call: &Call) -> Result<()> {
         .context("read_observation 参数必须为对象")?;
     ensure!(
         args.keys()
-            .all(|k| matches!(k.as_str(), "id" | "offset" | "limit")),
+            .all(|k| matches!(k.as_str(), "id" | "offset" | "limit" | "line_range" | "pattern")),
         "read_observation 含未知参数"
     );
     let id = args.get("id").and_then(Value::as_str).context("缺少 id")?;
@@ -234,6 +323,20 @@ pub(crate) fn validate(call: &Call) -> Result<()> {
             "limit 须在 1..=2000"
         );
     }
+    if let Some(range) = args.get("line_range") {
+        let arr = range.as_array().context("line_range 须为 [start, end]")?;
+        ensure!(arr.len() == 2, "line_range 须恰好含两个行号");
+        let start = arr[0].as_u64().context("line_range[0] 须为正整数")?;
+        let end = arr[1].as_u64().context("line_range[1] 须为正整数")?;
+        ensure!(
+            start >= 1 && end >= start && end.saturating_sub(start) < 20_000,
+            "line_range 范围无效"
+        );
+    }
+    if let Some(pat) = args.get("pattern") {
+        let s = pat.as_str().context("pattern 须为字符串")?;
+        ensure!(!s.is_empty() && s.len() <= 256, "pattern 长度须在 1..=256");
+    }
     Ok(())
 }
 
@@ -242,7 +345,13 @@ pub(crate) fn execute(store: &ObservationStore, call: &Call) -> Result<(String, 
     let id = call.arguments["id"].as_str().context("缺少 id")?;
     let offset = call.arguments["offset"].as_u64().unwrap_or(1) as usize;
     let limit = call.arguments["limit"].as_u64().unwrap_or(200) as usize;
-    match store.read_slice(id, offset, limit) {
+    let line_range = call
+        .arguments
+        .get("line_range")
+        .and_then(Value::as_array)
+        .and_then(|arr| Some((arr.first()?.as_u64()? as usize, arr.get(1)?.as_u64()? as usize)));
+    let pattern = call.arguments.get("pattern").and_then(Value::as_str);
+    match store.read_filtered(id, offset, limit, line_range, pattern) {
         Ok(val) => Ok((val.to_string(), false)),
         Err(err) => Ok((json!({"error": err.to_string()}).to_string(), true)),
     }
@@ -331,6 +440,72 @@ mod tests {
         let syms = extract_ast_skeleton("src/engine.rs", anchored_rust, 8);
         assert!(syms.iter().any(|s| s.contains("pub struct Engine")));
         assert!(syms.iter().any(|s| s.contains("pub fn compute_total")));
+        Ok(())
+    }
+
+    #[test]
+    fn read_observation_supports_line_range_and_pattern_filtering() -> Result<()> {
+        let store = ObservationStore::new_memory();
+        let content = (1..=50)
+            .map(|i| {
+                if i % 10 == 0 {
+                    format!("ERROR code=E{i:04}: cache miss at step {i}")
+                } else {
+                    format!("INFO line-{i} normal payload")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = store.put(&content, ObservationMeta::default());
+
+        // 1. Inclusive line_range
+        let ranged = store.read_filtered(&id, 1, 200, Some((10, 12)), None)?;
+        assert_eq!(ranged["linesReturned"], 3);
+        assert_eq!(ranged["lineRange"], json!([10, 12]));
+        let text = ranged["text"].as_str().unwrap();
+        assert!(text.contains("10| ERROR code=E0010"));
+        assert!(text.contains("12| INFO line-12"));
+        assert!(!text.contains("13|"));
+
+        // 2. Regex pattern filtering across full observation
+        let pat = store.read_filtered(&id, 1, 200, None, Some(r"E00[23]0"))?;
+        assert_eq!(pat["matchedLines"], 2);
+        assert_eq!(pat["linesReturned"], 2);
+        let pat_text = pat["text"].as_str().unwrap();
+        assert!(pat_text.contains("20| ERROR code=E0020"));
+        assert!(pat_text.contains("30| ERROR code=E0030"));
+        assert!(!pat_text.contains("10|"));
+
+        // 3. Invalid regex gracefully falls back to case-insensitive literal substring
+        let literal_call = Call {
+            id: "obs-1".into(),
+            name: READ_OBSERVATION_TOOL.into(),
+            arguments: json!({"id": id, "line_range": [15, 35], "pattern": "[unclosed_or_cache"}),
+        };
+        let (out_str, is_err) = execute(&store, &literal_call)?;
+        assert!(!is_err);
+        let parsed: Value = serde_json::from_str(&out_str)?;
+        assert_eq!(parsed["matchedLines"], 0);
+
+        let sub_call = Call {
+            id: "obs-2".into(),
+            name: READ_OBSERVATION_TOOL.into(),
+            arguments: json!({"id": id, "line_range": [15, 35], "pattern": "CACHE MISS"}),
+        };
+        let (sub_str, sub_err) = execute(&store, &sub_call)?;
+        assert!(!sub_err);
+        let sub_val: Value = serde_json::from_str(&sub_str)?;
+        assert_eq!(sub_val["matchedLines"], 2);
+        assert!(sub_val["text"].as_str().unwrap().contains("20| ERROR"));
+        assert!(sub_val["text"].as_str().unwrap().contains("30| ERROR"));
+
+        // 4. Invalid line_range rejected by validate()
+        let bad_call = Call {
+            id: "obs-bad".into(),
+            name: READ_OBSERVATION_TOOL.into(),
+            arguments: json!({"id": id, "line_range": [30, 10]}),
+        };
+        assert!(validate(&bad_call).is_err());
         Ok(())
     }
 }

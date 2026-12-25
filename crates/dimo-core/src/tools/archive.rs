@@ -1,6 +1,7 @@
 use super::{Call, Policy, engine::Revision, shell};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     io::Write,
@@ -78,9 +79,11 @@ impl Policy {
                 writeln!(file, "{row}\n{}", content.as_str().unwrap_or_default())?;
             }
             file.flush()?;
+            let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+            let handle = format!("hist_{}", &hash[..16]);
             Ok(Entry {
                 key,
-                handle: uuid::Uuid::new_v4().to_string(),
+                handle,
                 file,
                 revision,
             })

@@ -30,10 +30,12 @@ pub(super) fn observe(provider: &Provider, turn: &Turn<'_>, usage: Usage) -> (bo
             });
         }
     }
-    let cache_cliff = previous_rate
-        .zip(rate)
-        .is_some_and(|(old, new)| old - new >= 0.4)
-        || ttl_expired;
+    let expected_rebuild = turn.policy.take_intentional_cache_reset();
+    let cache_cliff = !expected_rebuild
+        && (previous_rate
+            .zip(rate)
+            .is_some_and(|(old, new)| old - new >= 0.4)
+            || ttl_expired);
     let mut step = 0;
     diagnostics::update(|trace| step = trace.step);
     turn.policy.diagnose(ExtendedDiagnostic::Cache {
