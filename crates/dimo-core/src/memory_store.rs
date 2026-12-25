@@ -26,7 +26,7 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\s*[:=]\s*["']?[^\s"']{8,}["']?"#,
     ]
     .into_iter()
-    .map(|pat| Regex::new(pat).expect("valid secret regex"))
+    .filter_map(|pat| Regex::new(pat).ok())
     .collect()
 });
 

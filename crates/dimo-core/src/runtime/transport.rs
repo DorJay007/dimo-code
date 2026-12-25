@@ -190,7 +190,9 @@ impl Provider {
             .build()
             .map_err(|_| anyhow::anyhow!("HTTP 初始化失败"))?;
         let _ = self.client.set(client);
-        Ok(self.client.get().expect("client initialized"))
+        self.client
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("HTTP 初始化失败"))
     }
 
     pub(super) fn effective_stream_idle(&self, timeout: Duration) -> Duration {

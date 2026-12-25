@@ -1,5 +1,3 @@
-node_modules/
-dist/
-*.tsbuildinfo
 /target/
+dist/
 .DS_Store

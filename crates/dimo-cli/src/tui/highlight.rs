@@ -561,7 +561,9 @@ pub(super) fn highlight_line<'a>(
         }
 
         // Non-ASCII or punctuation: advance one UTF-8 char
-        let ch = line[i..].chars().next().unwrap();
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
         let next = i + ch.len_utf8();
         push(&mut spans, &line[i..next], base);
         i = next;

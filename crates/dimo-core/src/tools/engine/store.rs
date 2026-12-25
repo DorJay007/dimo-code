@@ -141,10 +141,10 @@ fn safe(name: &str) -> bool {
         .any(|s| n.ends_with(s))
 }
 pub(in crate::tools) fn sensitive(text: &str) -> bool {
-    static PAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)-----BEGIN [A-Z ]*PRIVATE KEY|(?:sk-|ghp_|AKIA)[a-z0-9_-]{16,}|(?:api[_-]?key|password|access[_-]?token|secret)["']?\s*[:=]\s*["'][^"'\n]{8,}["']"#).unwrap()
+    static PAT: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)-----BEGIN [A-Z ]*PRIVATE KEY|(?:sk-|ghp_|AKIA)[a-z0-9_-]{16,}|(?:api[_-]?key|password|access[_-]?token|secret)["']?\s*[:=]\s*["'][^"'\n]{8,}["']"#).ok()
     });
-    PAT.is_match(text)
+    PAT.as_ref().is_some_and(|re| re.is_match(text))
 }
 const MAX: u64 = 512 << 20;
 impl Workspace {

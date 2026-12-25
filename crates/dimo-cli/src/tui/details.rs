@@ -286,7 +286,9 @@ impl Details {
         let (key, modifiers) = match event {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) if self.opened() => {
-                    let viewer = self.viewer.as_mut().unwrap();
+                    let Some(viewer) = self.viewer.as_mut() else {
+                        return false;
+                    };
                     let action = viewer
                         .tabs
                         .iter()

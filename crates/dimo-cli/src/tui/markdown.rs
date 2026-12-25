@@ -214,7 +214,9 @@ impl Rich {
             }
 
             // Fallback: emit single byte-char
-            let ch = text.chars().next().unwrap();
+            let Some(ch) = text.chars().next() else {
+                break;
+            };
             let len = ch.len_utf8();
             self.add(&text[..len], base);
             text = &text[len..];

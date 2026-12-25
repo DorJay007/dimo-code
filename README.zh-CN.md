@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./src/ui/brand/dimo.svg" alt="Dimo Code Logo" width="104" height="104" />
+  <img src="./docs/readme/dimo.svg" alt="Dimo Code Logo" width="104" height="104" />
 
   <h1>Dimo Code</h1>
 
@@ -18,7 +18,7 @@
     <a href="https://github.com/DorJay007/dimo-code"><img src="https://img.shields.io/badge/Author-DorJay007-2563EB?style=for-the-badge" alt="Author" /></a>
     <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/Version-2.0.0-0F172A?style=for-the-badge" alt="Version 2.0.0" /></a>
     <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Pure%20Rust-forbid(unsafe__code)-EA580C?style=for-the-badge" alt="Pure Rust" /></a>
-    <a href="https://github.com/DorJay007/dimo-code/releases"><img src="https://img.shields.io/badge/License-MIT-4F46E5?style=for-the-badge" alt="MIT License" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-4F46E5?style=for-the-badge" alt="MIT License" /></a>
   </p>
 </div>
 

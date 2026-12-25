@@ -754,8 +754,9 @@ impl App {
         );
 
         // Handle 4-tier Permission Menu first (unless Ctrl+C)
-        if !cancel && self.perm_menu.is_some() {
-            let menu = self.perm_menu.as_mut().unwrap();
+        if !cancel
+            && let Some(menu) = self.perm_menu.as_mut()
+        {
             let outcome = match event {
                 Event::Key(key) => menu.handle_key(key),
                 Event::Mouse(mouse) => menu.handle_mouse(mouse),
@@ -783,7 +784,9 @@ impl App {
                 .is_some_and(|p| p.kind == PickerKind::FileMention);
             match event {
                 Event::Mouse(mouse) => {
-                    let picker = self.picker.as_mut().unwrap();
+                    let Some(picker) = self.picker.as_mut() else {
+                        return Action::None;
+                    };
                     match picker.handle_mouse(mouse) {
                         PickerEvent::Handled => return Action::Redraw,
                         PickerEvent::Cancelled => {
@@ -834,7 +837,9 @@ impl App {
                         return Action::Redraw;
                     }
 
-                    let picker = self.picker.as_mut().unwrap();
+                    let Some(picker) = self.picker.as_mut() else {
+                        return Action::None;
+                    };
                     match picker.handle_key(key) {
                         PickerEvent::Handled => {
                             // Keep the composer text in sync with @query while filtering!

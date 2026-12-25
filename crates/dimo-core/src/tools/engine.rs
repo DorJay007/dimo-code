@@ -37,10 +37,9 @@ pub(super) fn raw_schema() -> Value {
         "Multiple focused local searches, round-robin merged with locations and scores. Optional shared path prefix."
     );
     let p = &mut s["parameters"];
-    p["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("information_request");
+    if let Some(props) = p["properties"].as_object_mut() {
+        props.remove("information_request");
+    }
     p["properties"]["queries"] =
         json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6});
     p["required"] = json!(["queries"]);
@@ -441,8 +440,9 @@ impl Engine {
             return Ok((self.request(&call.name, call.arguments, budget)?, false));
         }
         let key = json!([call.name, call.arguments, budget]).to_string();
-        if let Some(index) = self.results.iter().position(|(entry, ..)| entry == &key) {
-            let entry = self.results.remove(index).expect("existing cache entry");
+        if let Some(index) = self.results.iter().position(|(entry, ..)| entry == &key)
+            && let Some(entry) = self.results.remove(index)
+        {
             let result = entry.1.clone();
             self.results.push_back(entry);
             return Ok((result, true));
@@ -624,7 +624,7 @@ impl Dirty {
 fn watch(root: &Path, dir: &Path, dirty: Arc<Mutex<Dirty>>) -> Result<notify::RecommendedWatcher> {
     let dir = dir.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let mut pending = dirty.lock().unwrap();
+        let mut pending = dirty.lock().unwrap_or_else(|e| e.into_inner());
         match event {
             Ok(event) if event.kind.is_access() => (),
             Ok(event)
@@ -751,7 +751,9 @@ impl Worker {
                                     .is_some_and(|(current, last)| Arc::ptr_eq(current, last));
                                 let refresh = if !job.modified.is_empty() {
                                     last_batch = None;
-                                    let _ = std::mem::take(&mut *dirty.lock().unwrap());
+                                    let _ = std::mem::take(
+                                        &mut *dirty.lock().unwrap_or_else(|e| e.into_inner()),
+                                    );
                                     let abs_paths: Vec<std::path::PathBuf> = job
                                         .modified
                                         .iter()
@@ -762,7 +764,9 @@ impl Worker {
                                     Ok(())
                                 } else {
                                     last_batch = None;
-                                    let mut pending = std::mem::take(&mut *dirty.lock().unwrap());
+                                    let mut pending = std::mem::take(
+                                        &mut *dirty.lock().unwrap_or_else(|e| e.into_inner()),
+                                    );
                                     let verify = _watch.is_none()
                                         || (job.query.is_none() && job.batch_queries.is_empty())
                                         || engine.status.is_null()
@@ -803,7 +807,10 @@ impl Worker {
                                             let content = match job.query {
                                                 Some((mut call, budget)) => {
                                                     if call.name == "repo_map" {
-                                                        let current = tokenizer.lock().unwrap().clone();
+                                                        let current = tokenizer
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner())
+                                                            .clone();
                                                         if !Arc::ptr_eq(&current, &engine.counter) {
                                                             engine.counter = current;
                                                             engine.results.retain(|(key, ..)| {
@@ -814,7 +821,7 @@ impl Worker {
                                                             call.arguments["focus"] = json!(
                                                                 reads
                                                                     .lock()
-                                                                    .unwrap()
+                                                                    .unwrap_or_else(|e| e.into_inner())
                                                                     .keys()
                                                                     .take(32)
                                                                     .collect::<Vec<_>>()
@@ -869,7 +876,10 @@ impl Worker {
                                             );
                                             // Sync tokenizer once before running immutable parallel queries.
                                             if job.batch_queries.iter().any(|(c, _)| c.name == "repo_map") {
-                                                let current = tokenizer.lock().unwrap().clone();
+                                                let current = tokenizer
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clone();
                                                 if !Arc::ptr_eq(&current, &engine.counter) {
                                                     engine.counter = current;
                                                     engine.results.retain(|(key, ..)| {
@@ -879,7 +889,7 @@ impl Worker {
                                             }
                                             let default_focus: Vec<String> = reads
                                                 .lock()
-                                                .unwrap()
+                                                .unwrap_or_else(|e| e.into_inner())
                                                 .keys()
                                                 .take(32)
                                                 .cloned()
@@ -912,11 +922,8 @@ impl Worker {
                                                         .results
                                                         .iter()
                                                         .position(|(entry, ..)| entry == key)
+                                                    && let Some(entry) = engine.results.remove(pos)
                                                 {
-                                                    let entry = engine
-                                                        .results
-                                                        .remove(pos)
-                                                        .expect("existing cache entry");
                                                     let val = entry.1.clone();
                                                     engine.results.push_back(entry);
                                                     slots[idx] = Some((val, true));
@@ -953,7 +960,8 @@ impl Worker {
                                             for ((call, _, key), slot) in
                                                 prepared.into_iter().zip(slots)
                                             {
-                                                let (val, hit) = slot.expect("slot filled");
+                                                let (val, hit) =
+                                                    slot.context("并行索引查询结果缺失")?;
                                                 if !hit && call.name != "index-status" {
                                                     let file = if matches!(
                                                         call.name.as_str(),
@@ -1023,7 +1031,9 @@ impl Worker {
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(_) => {
                                 last_batch = None;
-                                let mut pending = std::mem::take(&mut *dirty.lock().unwrap());
+                                let mut pending = std::mem::take(
+                                    &mut *dirty.lock().unwrap_or_else(|e| e.into_inner()),
+                                );
                                 pool.install(|| pending.flush(&mut engine, &stop, false))?
                             }
                         }
@@ -1127,7 +1137,9 @@ pub fn offline(root: &Path, home: &Path, action: &str, q: &str, mode: &str) -> R
             let dirty = Arc::new(Mutex::new(Dirty::default()));
             let _watch = watch(&e.ws.root, &e.ws.dir, dirty.clone())?;
             loop {
-                let mut pending = std::mem::take(&mut *dirty.lock().unwrap());
+                let mut pending = std::mem::take(
+                    &mut *dirty.lock().unwrap_or_else(|e| e.into_inner()),
+                );
                 if pending.full || !pending.paths.is_empty() {
                     pool.install(|| pending.flush(&mut e, &cancel, false))?;
                     if e.ws.needs_save {

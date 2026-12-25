@@ -121,8 +121,10 @@ impl EditValidationFailure {
         failure
     }
     fn batch_failure(mut failures: Vec<Self>) -> Self {
-        if failures.len() == 1 {
-            return failures.pop().unwrap();
+        if failures.len() == 1
+            && let Some(single) = failures.pop()
+        {
+            return single;
         }
         let mut primary = failures[0].clone_shallow();
         primary.suggestion = "多文件事务组校验失败，所有文件均未写入（0 落盘）。请按 fileFailures 逐文件修复后再提交。";
