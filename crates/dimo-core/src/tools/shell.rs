@@ -576,7 +576,7 @@ async fn shell_cancel_and_session_drop_reaps_entire_process_group_including_gran
             "grandchild sleep pid {grandchild_pid} must be dead after foreground cancel"
         );
         let kill_zero = std::process::Command::new("/bin/kill")
-            .args(["-0", &format!("-{pgid}")])
+            .args(["-0", "--", &format!("-{pgid}")])
             .stderr(std::process::Stdio::null())
             .status()?;
         assert!(
@@ -629,7 +629,7 @@ async fn shell_cancel_and_session_drop_reaps_entire_process_group_including_gran
             "background grandchild pid {grandchild_pid} must be dead on Session drop"
         );
         let kill_zero = std::process::Command::new("/bin/kill")
-            .args(["-0", &format!("-{pgid}")])
+            .args(["-0", "--", &format!("-{pgid}")])
             .stderr(std::process::Stdio::null())
             .status()?;
         assert!(

@@ -1,6 +1,8 @@
 use super::{ConstraintLedger, ExtendedDiagnostic};
 use crate::tools::{Call, Policy, shell};
-use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
