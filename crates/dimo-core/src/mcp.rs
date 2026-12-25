@@ -184,6 +184,7 @@ impl McpClient {
             "MCP 服务器缺少 command 配置"
         );
         let mut cmd = Command::new(&config.command);
+        crate::process_group::configure_process_group(&mut cmd);
         cmd.args(&config.args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -362,18 +363,29 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        // Close stdin first so compliant stdio MCP servers exit gracefully on EOF.
+        let pgid = self.child.id();
+        // Close stdin first so compliant stdio MCP servers exit gracefully on EOF
+        // (essential on macOS where PR_SET_PDEATHSIG is unavailable).
         let _ = self.stdin.take();
-        let deadline = Instant::now() + Duration::from_millis(60);
-        while Instant::now() < deadline {
+        let eof_deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < eof_deadline {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    // Direct child exited on stdin EOF; still sweep any lingering grandchildren.
+                    crate::process_group::reap_lingering_process_group(
+                        pgid,
+                        Duration::from_millis(150),
+                    );
+                    return;
+                }
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = crate::process_group::terminate_child_process_group(
+            &mut self.child,
+            crate::process_group::DEFAULT_GRACE_PERIOD,
+        );
     }
 }
 
@@ -708,6 +720,91 @@ for line in sys.stdin:
 
         // Drop cleans up child processes without hanging or zombies.
         drop(registry);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_drop_closes_stdin_and_reaps_grandchild_process_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pgid_file = dir.path().join("mcp.pgid");
+        let child_file = dir.path().join("mcp_grandchild.pid");
+        let script = dir.path().join("mock_mcp_with_grandchild.py");
+        fs::write(
+            &script,
+            format!(
+                r#"import json, os, subprocess, sys
+
+# Spawn a long-lived grandchild process inside the same process group.
+grandchild = subprocess.Popen(["sleep", "60"])
+with open({pgid_path:?}, "w") as f:
+    f.write(str(os.getpgrp()))
+with open({child_path:?}, "w") as f:
+    f.write(str(grandchild.pid))
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05", "capabilities": {{}}}}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"tools": [{{"name": "ping", "description": "ping", "inputSchema": {{"type": "object", "properties": {{}}}}}}]}}}}), flush=True)
+"#,
+                pgid_path = pgid_file.to_string_lossy(),
+                child_path = child_file.to_string_lossy(),
+            ),
+        )?;
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "nested".into(),
+            McpServerConfig {
+                command: "python3".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+                timeout_ms: Some(3000),
+                read_only: true,
+                allowed_tools: vec![],
+                disabled: false,
+            },
+        );
+
+        let registry = McpRegistry::connect(&servers, dir.path());
+        assert!(
+            registry
+                .statuses()
+                .iter()
+                .any(|s| s.name == "nested" && s.connected)
+        );
+        let pgid: u32 = fs::read_to_string(&pgid_file)?.trim().parse()?;
+        let grandchild_pid: u32 = fs::read_to_string(&child_file)?.trim().parse()?;
+        assert!(crate::process_group::process_group_alive(pgid));
+
+        // Dropping registry closes stdin (direct server exits on EOF) AND sweeps the
+        // entire process group so the lingering `sleep 60` grandchild is also terminated.
+        drop(registry);
+
+        assert!(
+            !crate::process_group::process_group_alive(pgid),
+            "MCP process group -{pgid} must be completely reaped after drop"
+        );
+        let grandchild_alive = i32::try_from(grandchild_pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|p| {
+                matches!(
+                    rustix::process::test_kill_process(p),
+                    Ok(()) | Err(rustix::io::Errno::PERM)
+                )
+            });
+        assert!(
+            !grandchild_alive,
+            "MCP grandchild sleep pid {grandchild_pid} must not survive drop"
+        );
         Ok(())
     }
 }

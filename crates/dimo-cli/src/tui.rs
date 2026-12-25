@@ -26,6 +26,7 @@ use crossterm::{
         Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use dimo_core::{
     runtime::{self, Detail as DiagDetail, Diagnostic, FailedDraft, RequestError, Usage},
@@ -40,7 +41,11 @@ use std::{
     cell::RefCell,
     io::{self, Write},
     path::PathBuf,
-    sync::{Arc, Once, mpsc},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use telemetry_adapter::{AuxModelInfo, TelemetryAdapter};
@@ -160,16 +165,27 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+fn init_terminal() -> io::Result<DefaultTerminal> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
+    ratatui::Terminal::new(backend)
+}
+
 fn restore_terminal_modes() {
+    // Explicitly ignore all errors (EIO / EPIPE / ENXIO / EBADF) when the TTY
+    // is already closed or revoked; never call `ratatui::restore()` (which uses
+    // `eprintln!` and can panic on a dead stderr).
+    let _ = disable_raw_mode();
     let mut out = io::stdout();
     let _ = execute!(
         out,
         DisableMouseCapture,
         DisableBracketedPaste,
-        crossterm::cursor::Show
+        crossterm::cursor::Show,
+        LeaveAlternateScreen,
     );
     let _ = out.flush();
-    ratatui::restore();
 }
 
 fn install_terminal_panic_hook() {
@@ -1778,12 +1794,13 @@ impl App {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn review_proposal(
+    async fn review_proposal(
         &mut self,
         terminal: &mut DefaultTerminal,
         chat: &Chat<'_>,
         proposal: dimo_core::transaction::Proposal,
         messages: &mut Vec<Value>,
+        signals: &mut ShutdownSignals,
     ) -> Result<()> {
         self.feed.scroll = 0;
         self.feed.details.close();
@@ -1852,8 +1869,19 @@ impl App {
         self.approval = Some(preview);
         let mut outcome = "用户未批准编辑提案，文件未修改。";
         while self.approval.is_some() {
-            terminal.draw(|frame| self.draw(frame, chat))?;
-            let Some(ev) = read_input_safe()? else {
+            if signals.is_triggered() {
+                let _ = self.resolve_approval(ApprovalChoice::Reject);
+                break;
+            }
+            if let Err(err) = terminal.draw(|frame| self.draw(frame, chat)) {
+                if is_fatal_io(&err) {
+                    signals.trigger();
+                    let _ = self.resolve_approval(ApprovalChoice::Reject);
+                    break;
+                }
+                return Err(err.into());
+            }
+            let Some(ev) = next_input_or_shutdown(signals).await? else {
                 let _ = self.resolve_approval(ApprovalChoice::Reject);
                 break;
             };
@@ -1895,6 +1923,7 @@ impl App {
         terminal: &mut DefaultTerminal,
         chat: &Chat<'_>,
         messages: &[Value],
+        signals: &mut ShutdownSignals,
     ) -> Result<Option<Vec<Value>>> {
         let (mut policy, mut system) = chat.prepare()?;
         if !self.cache_session_id.is_empty() {
@@ -2044,14 +2073,20 @@ impl App {
         tokio::pin!(task);
         let mut tick = tokio::time::interval(Duration::from_millis(33));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut signals = ShutdownSignals::register();
+        let mut consecutive_input_errors: u8 = 0;
         loop {
             tokio::select! {
+                biased;
                 _ = signals.wait() => {
                     policy.revoke();
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, "termination signal").into());
                 }
                 _ = tick.tick() => {
+                    if signals.is_triggered() || !probe_tty_alive() {
+                        signals.trigger();
+                        policy.revoke();
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "terminal disconnected").into());
+                    }
                     let mut ui = app.borrow_mut();
                     while let Ok(diag) = diag_rx.try_recv() {
                         ui.handle_diagnostic(diag);
@@ -2081,24 +2116,25 @@ impl App {
                     {
                         ui.handle_live_proposal(chat, proposal, responder);
                     }
-                    terminal.draw(|frame| ui.draw(frame, chat))?;
-                    for _ in 0..64 {
-                        match event::poll(Duration::ZERO) {
-                            Ok(true) => {}
-                            Ok(false) => break,
-                            Err(err) if is_fatal_io(&err) => {
-                                policy.revoke();
-                                return Err(err.into());
-                            }
-                            Err(_) => break,
+                    if let Err(err) = terminal.draw(|frame| ui.draw(frame, chat)) {
+                        if is_fatal_io(&err) {
+                            signals.trigger();
                         }
-                        let input = match event::read() {
-                            Ok(ev) => ev,
-                            Err(err) if is_fatal_io(&err) => {
+                        policy.revoke();
+                        return Err(err.into());
+                    }
+                    for _ in 0..64 {
+                        let input = match poll_next_event(signals, &mut consecutive_input_errors)? {
+                            PollInput::Event(ev) => ev,
+                            PollInput::Empty => break,
+                            PollInput::Shutdown => {
                                 policy.revoke();
-                                return Err(err.into());
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "terminal disconnected",
+                                )
+                                .into());
                             }
-                            Err(_) => break,
                         };
                         let wheel = ui.approval.is_none() && matches!(&input, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown));
                         match ui.input(input) {
@@ -2198,34 +2234,195 @@ fn forget_snapshots(messages: &mut Vec<Value>) {
     });
 }
 
-fn is_fatal_io(err: &io::Error) -> bool {
-    matches!(
+pub(crate) fn is_fatal_io(err: &io::Error) -> bool {
+    if matches!(
         err.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
-    )
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        let errno = rustix::io::Errno::from_raw_os_error(code);
+        if matches!(
+            errno,
+            rustix::io::Errno::IO
+                | rustix::io::Errno::BADF
+                | rustix::io::Errno::NXIO
+                | rustix::io::Errno::NOTTY
+                | rustix::io::Errno::PIPE
+                | rustix::io::Errno::CONNRESET
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
-fn read_input_safe() -> io::Result<Option<Event>> {
+/// Non-blocking TTY liveness probe executed BEFORE any `crossterm::event::poll` / `read`.
+///
+/// Crucially guards against crossterm 0.28's `mio` Unix event source bug where reading
+/// `Ok(0)` (EOF) or `Err(EIO)` / `Err(EBADF)` from a disconnected PTY slave spins forever
+/// at 100% CPU inside `TTY_TOKEN => loop { tty_fd.read(...) }` and starves the Tokio runtime.
+#[cfg(unix)]
+fn probe_tty_alive() -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+
+    let stdin = rustix::stdio::stdin();
+    let stdout = rustix::stdio::stdout();
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
     loop {
-        match event::read() {
-            Ok(input) => {
-                if !matches!(&input, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)))
+        let mut fds = [
+            PollFd::new(&stdin, PollFlags::IN),
+            PollFd::new(&stdout, PollFlags::empty()),
+        ];
+        match poll(&mut fds, Some(&zero)) {
+            Ok(_) => {
+                let in_revents = fds[0].revents();
+                let out_revents = fds[1].revents();
+                if in_revents.intersects(PollFlags::HUP | PollFlags::ERR)
+                    || out_revents.intersects(PollFlags::HUP | PollFlags::ERR)
                 {
-                    return Ok(Some(input));
+                    return false;
                 }
+                if (in_revents.contains(PollFlags::NVAL)
+                    && rustix::termios::tcgetattr(stdin).is_err())
+                    || (out_revents.contains(PollFlags::NVAL)
+                        && rustix::termios::tcgetattr(stdout).is_err())
+                {
+                    return false;
+                }
+                if in_revents.contains(PollFlags::IN) {
+                    match rustix::io::ioctl_fionread(stdin) {
+                        // Readable fd with 0 bytes available indicates EOF on a closed PTY/pipe.
+                        Ok(0) => return false,
+                        Ok(_) => return true,
+                        Err(err)
+                            if matches!(
+                                err,
+                                Errno::IO
+                                    | Errno::BADF
+                                    | Errno::NXIO
+                                    | Errno::NOTTY
+                                    | Errno::PIPE
+                            ) =>
+                        {
+                            return false;
+                        }
+                        Err(_) => return true,
+                    }
+                }
+                return true;
             }
-            Err(err) if is_fatal_io(&err) => return Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+            Err(Errno::INTR) => continue,
+            Err(_) => return false,
         }
     }
 }
 
+#[cfg(not(unix))]
+fn probe_tty_alive() -> bool {
+    true
+}
+
+const MAX_CONSECUTIVE_INPUT_ERRORS: u8 = 3;
+
+enum PollInput {
+    Event(Event),
+    Empty,
+    Shutdown,
+}
+
+fn is_noisy_mouse_event(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Mouse(mouse)
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+            )
+    )
+}
+
+/// Non-blocking, dead-TTY-safe event read. Never enters blocking `event::read()` when no
+/// input is pending, never spins on closed PTYs, and treats fatal or repeated I/O errors
+/// as an immediate shutdown signal.
+fn poll_next_event(
+    signals: &ShutdownSignals,
+    consecutive_errors: &mut u8,
+) -> io::Result<PollInput> {
+    for _ in 0..64 {
+        if signals.is_triggered() || !probe_tty_alive() {
+            signals.trigger();
+            return Ok(PollInput::Shutdown);
+        }
+        match event::poll(Duration::ZERO) {
+            Ok(false) => {
+                *consecutive_errors = 0;
+                return Ok(PollInput::Empty);
+            }
+            Ok(true) => {}
+            Err(err) if is_fatal_io(&err) => {
+                signals.trigger();
+                return Ok(PollInput::Shutdown);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *consecutive_errors = consecutive_errors.saturating_add(1);
+                if *consecutive_errors >= MAX_CONSECUTIVE_INPUT_ERRORS {
+                    signals.trigger();
+                    return Ok(PollInput::Shutdown);
+                }
+                return Ok(PollInput::Empty);
+            }
+        }
+        if signals.is_triggered() || !probe_tty_alive() {
+            signals.trigger();
+            return Ok(PollInput::Shutdown);
+        }
+        match event::read() {
+            Ok(ev) => {
+                *consecutive_errors = 0;
+                if is_noisy_mouse_event(&ev) {
+                    continue;
+                }
+                return Ok(PollInput::Event(ev));
+            }
+            Err(err) if is_fatal_io(&err) => {
+                signals.trigger();
+                return Ok(PollInput::Shutdown);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *consecutive_errors = consecutive_errors.saturating_add(1);
+                if *consecutive_errors >= MAX_CONSECUTIVE_INPUT_ERRORS {
+                    signals.trigger();
+                    return Ok(PollInput::Shutdown);
+                }
+                return Ok(PollInput::Empty);
+            }
+        }
+    }
+    Ok(PollInput::Empty)
+}
+
 struct ShutdownSignals {
+    triggered: Arc<AtomicBool>,
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sighup: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
 }
 
 impl ShutdownSignals {
@@ -2234,33 +2431,46 @@ impl ShutdownSignals {
         {
             use tokio::signal::unix::{SignalKind, signal};
             Self {
+                triggered: Arc::new(AtomicBool::new(false)),
                 sigterm: signal(SignalKind::terminate()).ok(),
                 sighup: signal(SignalKind::hangup()).ok(),
+                sigint: signal(SignalKind::interrupt()).ok(),
             }
         }
         #[cfg(not(unix))]
         {
-            Self {}
+            Self {
+                triggered: Arc::new(AtomicBool::new(false)),
+            }
         }
     }
 
+    fn is_triggered(&self) -> bool {
+        self.triggered.load(Ordering::Acquire)
+    }
+
+    fn trigger(&self) {
+        self.triggered.store(true, Ordering::Release);
+    }
+
     async fn wait(&mut self) {
+        if self.is_triggered() {
+            return;
+        }
         #[cfg(unix)]
         {
-            match (&mut self.sigterm, &mut self.sighup) {
-                (Some(t), Some(h)) => {
-                    tokio::select! {
-                        _ = t.recv() => {},
-                        _ = h.recv() => {},
+            async fn recv_opt(sig: &mut Option<tokio::signal::unix::Signal>) {
+                match sig {
+                    Some(s) => {
+                        let _ = s.recv().await;
                     }
+                    None => std::future::pending::<()>().await,
                 }
-                (Some(t), None) => {
-                    let _ = t.recv().await;
-                }
-                (None, Some(h)) => {
-                    let _ = h.recv().await;
-                }
-                (None, None) => std::future::pending::<()>().await,
+            }
+            tokio::select! {
+                _ = recv_opt(&mut self.sigterm) => self.trigger(),
+                _ = recv_opt(&mut self.sighup) => self.trigger(),
+                _ = recv_opt(&mut self.sigint) => self.trigger(),
             }
         }
         #[cfg(not(unix))]
@@ -2271,23 +2481,21 @@ impl ShutdownSignals {
 }
 
 async fn next_input_or_shutdown(signals: &mut ShutdownSignals) -> io::Result<Option<Event>> {
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(33));
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut consecutive_errors: u8 = 0;
     loop {
+        if signals.is_triggered() {
+            return Ok(None);
+        }
         tokio::select! {
+            biased;
             _ = signals.wait() => return Ok(None),
             _ = poll_tick.tick() => {
-                match event::poll(Duration::ZERO) {
-                    Ok(true) => {
-                        let Some(ev) = read_input_safe()? else {
-                            return Ok(None);
-                        };
-                        return Ok(Some(ev));
-                    }
-                    Ok(false) => continue,
-                    Err(err) if is_fatal_io(&err) => return Ok(None),
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
+                match poll_next_event(signals, &mut consecutive_errors)? {
+                    PollInput::Event(ev) => return Ok(Some(ev)),
+                    PollInput::Shutdown => return Ok(None),
+                    PollInput::Empty => continue,
                 }
             }
         }
@@ -2297,19 +2505,39 @@ async fn next_input_or_shutdown(signals: &mut ShutdownSignals) -> io::Result<Opt
 pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()> {
     chat.offer_workspace();
     install_terminal_panic_hook();
+    let mut signals = ShutdownSignals::register();
+    if !probe_tty_alive() {
+        return Ok(());
+    }
     let _restore = Restore;
-    let mut terminal = ratatui::try_init()?;
-    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    let mut terminal = match init_terminal() {
+        Ok(term) => term,
+        Err(err) if is_fatal_io(&err) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if let Err(err) = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture) {
+        if is_fatal_io(&err) {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
     let mut app = App {
         aux_model: AuxModelInfo::from_config(chat.cfg, chat.provider),
         current_model: chat.model.to_owned(),
         ..App::default()
     };
     app.restore_history(chat, &history);
-    let mut signals = ShutdownSignals::register();
     let mut initial = (!chat.args.prompt.is_empty()).then(|| chat.args.prompt.join(" "));
     loop {
-        terminal.draw(|frame| app.draw(frame, chat))?;
+        if signals.is_triggered() || !probe_tty_alive() {
+            break;
+        }
+        if let Err(err) = terminal.draw(|frame| app.draw(frame, chat)) {
+            if is_fatal_io(&err) {
+                break;
+            }
+            return Err(err.into());
+        }
         let action = if let Some(text) = initial.take() {
             Action::Submit(text)
         } else {
@@ -2368,12 +2596,29 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
                 let draft = app.editor.expanded_text();
                 restore_terminal_modes();
                 let edit_res = editor::run_external_editor(&draft);
-                terminal = ratatui::try_init()?;
-                execute!(io::stdout(), EnableBracketedPaste)?;
+                if signals.is_triggered() || !probe_tty_alive() {
+                    break;
+                }
+                terminal = match init_terminal() {
+                    Ok(term) => term,
+                    Err(err) if is_fatal_io(&err) => break,
+                    Err(err) => return Err(err.into()),
+                };
+                if let Err(err) = execute!(io::stdout(), EnableBracketedPaste) {
+                    if is_fatal_io(&err) {
+                        break;
+                    }
+                    return Err(err.into());
+                }
                 if app.mouse_enabled {
                     let _ = execute!(io::stdout(), EnableMouseCapture);
                 }
-                terminal.clear()?;
+                if let Err(err) = terminal.clear() {
+                    if is_fatal_io(&err) {
+                        break;
+                    }
+                    return Err(err.into());
+                }
                 match edit_res {
                     Ok(updated) => {
                         app.editor.set_text(updated);
@@ -2428,7 +2673,9 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
                 &question,
                 &encoded_images,
             ));
-        let result = app.generate(&mut terminal, chat, &history.messages).await;
+        let result = app
+            .generate(&mut terminal, chat, &history.messages, &mut signals)
+            .await;
         let elapsed = turn_started.elapsed();
         history.messages.pop();
         app.approval = None;
@@ -2436,15 +2683,23 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
         app.phase.clear();
         app.feed.finish_thinking(&app.theme);
         app.feed.finish_stream(&app.theme);
+        if signals.is_triggered() {
+            break;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let result = match (result, app.proposal.take()) {
             (Ok(Some(mut messages)), Some(proposal)) => {
-                let review = app.review_proposal(&mut terminal, chat, proposal, &mut messages);
+                let review = app
+                    .review_proposal(&mut terminal, chat, proposal, &mut messages, &mut signals)
+                    .await;
                 app.approval = None;
                 review.map(|()| Some(messages))
             }
             (result, _) => result,
         };
+        if signals.is_triggered() {
+            break;
+        }
         match result {
             Ok(Some(messages)) => {
                 // Consume any stale draft on success
@@ -3726,5 +3981,40 @@ mod tests {
             let _ = &mut chat;
         }
         Ok(())
+    }
+
+    #[test]
+    fn fatal_io_classifies_dead_tty_and_pipe_errors() {
+        assert!(is_fatal_io(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "broken pipe"
+        )));
+        assert!(is_fatal_io(&io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "eof"
+        )));
+        #[cfg(unix)]
+        {
+            for errno in [
+                rustix::io::Errno::IO,
+                rustix::io::Errno::BADF,
+                rustix::io::Errno::NXIO,
+                rustix::io::Errno::NOTTY,
+                rustix::io::Errno::PIPE,
+            ] {
+                assert!(
+                    is_fatal_io(&io::Error::from_raw_os_error(errno.raw_os_error())),
+                    "expected errno {errno:?} to be fatal"
+                );
+            }
+        }
+        assert!(!is_fatal_io(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(!is_fatal_io(&io::Error::new(
+            io::ErrorKind::Interrupted,
+            "eintr"
+        )));
     }
 }

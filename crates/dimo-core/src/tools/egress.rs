@@ -20,6 +20,10 @@ impl Policy {
         Ok(())
     }
 
+    pub(crate) fn revoked_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.revoked.subscribe()
+    }
+
     pub(crate) async fn cancelled(&self) {
         let mut receiver = self.revoked.subscribe();
         let _ = receiver.wait_for(|revoked| *revoked).await;
