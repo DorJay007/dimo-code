@@ -4,10 +4,11 @@ use clap::Args as ClapArgs;
 use dimo_core::{
     config::{Config, Provider},
     runtime::{
-        self, BudgetExceeded, BudgetGuardrails, DEFAULT_CONTEXT_SOFT_CAP_TOKENS,
+        self, BudgetExceeded, BudgetGuardrails, ContextProfile,
         DEFAULT_FILE_READ_THRESHOLD_BYTES, DEFAULT_INGRESS_THRESHOLD_BYTES, Detail, Event,
         ExtendedDiagnostic, HandoffCapsule, IngressConfig, ModelRouter, ObservationStore,
         RequestError, SubagentConfig, Turn, Usage, VerifyConfig, WorkflowSnapshot,
+        resolve_context_soft_cap_tokens,
     },
     session::{Store, new_id},
     tools::{Mode, Policy, post_edit::PostEditCheckConfig, shell},
@@ -112,9 +113,12 @@ pub(crate) struct ExecArgs {
     /// 模型上下文窗口（Token）
     #[arg(long)]
     pub context_window: Option<usize>,
-    /// 防降智活跃上下文软上限（Token，默认 48000，与 75% 窗口取较小值触发批量冷凝）
+    /// 防降智活跃上下文软上限（Token，默认按窗口自适应：128k→64k、200k+→100k）
     #[arg(long)]
     pub context_soft_cap: Option<usize>,
+    /// 上下文预算预设（balanced 自适应 | lean 48k 紧凑模式）
+    #[arg(long, value_parser = ["balanced", "lean"])]
+    pub context_profile: Option<String>,
     /// 入口蒸馏阈值（字节，默认 4096；超过时零延迟归档至 ObservationStore 并提取结构化摘要）
     #[arg(long)]
     pub ingress_threshold: Option<usize>,
@@ -368,11 +372,18 @@ pub(crate) fn run_exec(
     let out_id = new_id();
     let session_id = history.effective_cache_session_id(&out_id);
     policy.set_cache_session_id(session_id);
-    policy.set_context_soft_cap(
-        args.context_soft_cap
-            .or(cfg.context_soft_cap)
-            .or(Some(DEFAULT_CONTEXT_SOFT_CAP_TOKENS)),
+    let context_window = Chat::resolve_context_window(args.context_window, provider, cfg, model);
+    let context_profile = args
+        .context_profile
+        .as_deref()
+        .and_then(ContextProfile::parse)
+        .unwrap_or_default();
+    let effective_soft_cap = resolve_context_soft_cap_tokens(
+        args.context_soft_cap.or(cfg.context_soft_cap),
+        context_profile,
+        context_window,
     );
+    policy.set_context_soft_cap(Some(effective_soft_cap));
     policy.set_cache_retention(
         args.cache_retention
             .clone()
@@ -587,8 +598,6 @@ pub(crate) fn run_exec(
         system.push('\n');
         system.push_str(memory_snapshot.trim_end());
     }
-
-    let context_window = Chat::resolve_context_window(args.context_window, provider, cfg, model);
 
     let step_state = Arc::new(Mutex::new(StepState::default()));
     let any_cache_cliff = Arc::new(AtomicBool::new(false));

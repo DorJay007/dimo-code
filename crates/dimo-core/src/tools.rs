@@ -153,6 +153,7 @@ pub struct Policy {
     cache_session_id: Arc<str>,
     pub(crate) turn_project_revisions: Arc<std::sync::Mutex<TurnProjectRevisions>>,
     pub(crate) cache_sample: Arc<std::sync::Mutex<Option<crate::runtime::CacheSample>>>,
+    pub(crate) expected_cache_rebuild: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Policy {
     pub(crate) fn edit_enabled(&self, name: &str) -> bool {
@@ -328,6 +329,7 @@ impl Policy {
             cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
             turn_project_revisions: self.turn_project_revisions.clone(),
             cache_sample: Default::default(),
+            expected_cache_rebuild: Default::default(),
         })
     }
 
@@ -592,6 +594,7 @@ impl Policy {
             cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
             turn_project_revisions: Default::default(),
             cache_sample: Default::default(),
+            expected_cache_rebuild: Default::default(),
             root: root.to_owned(),
         })
     }
@@ -605,6 +608,16 @@ impl Policy {
 
     pub(crate) fn cache_session_id(&self) -> &str {
         &self.cache_session_id
+    }
+
+    pub(crate) fn mark_intentional_cache_reset(&self) {
+        self.expected_cache_rebuild
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn take_intentional_cache_reset(&self) -> bool {
+        self.expected_cache_rebuild
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub(crate) fn has_workspace_read_access(&self) -> bool {
