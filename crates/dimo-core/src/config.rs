@@ -19,6 +19,22 @@ pub enum Protocol {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
+    #[serde(default)]
+    pub aux_model: Option<String>,
+    #[serde(default)]
+    pub cache_ttl_seconds: Option<u64>,
+    #[serde(skip)]
+    pub(crate) draft: std::sync::Mutex<Option<crate::runtime::FailedDraft>>,
+    #[serde(skip)]
+    pub(crate) budgets: std::sync::Mutex<BTreeMap<(String, usize), crate::runtime::InputBudget>>,
+    #[serde(skip)]
+    pub(crate) usage_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) client: std::sync::OnceLock<reqwest::Client>,
+    #[serde(default)]
+    pub(crate) stream_idle_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) first_response_ms: Option<u64>,
     pub id: String,
     #[serde(rename = "type")]
     pub protocol: Protocol,
@@ -30,6 +46,14 @@ pub struct Provider {
     pub models: Vec<String>,
     #[serde(default)]
     pub default_model: String,
+    #[serde(default)]
+    pub context_window: Option<usize>,
+    #[serde(default)]
+    pub model_context_windows: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub(crate) history_summary: Option<bool>,
+    #[serde(default)]
+    pub(crate) prompt_cache: Option<bool>,
     #[serde(default)]
     pub(crate) headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -52,11 +76,14 @@ impl Provider {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
+    pub aux_model: Option<String>,
     pub providers: Vec<Provider>,
     pub default_provider_id: String,
     pub default_model: String,
     pub thinking: String,
     pub timeout_ms: u64,
+    pub max_turns: u32,
+    pub context_window: Option<usize>,
     version: Option<u32>,
 }
 fn var(k: &str) -> String {
@@ -93,6 +120,17 @@ impl Config {
  {"id":"anthropic","type":"anthropic","models":["claude-sonnet-4-5","claude-opus-4-5"]},
  {"id":"gemini","type":"gemini_ai_studio","models":["gemini-2.5-pro","gemini-2.5-flash"]}]))?;
         }
+        if c.max_turns == 0 {
+            c.max_turns = 40;
+        }
+        let window = var("DIMO_CODE_CONTEXT_WINDOW");
+        if !window.is_empty() {
+            c.context_window = Some(
+                window
+                    .parse()
+                    .context("DIMO_CODE_CONTEXT_WINDOW 需要填写 token 数")?,
+            );
+        }
         if c.timeout_ms < 5000 {
             c.timeout_ms = 180000;
         }
@@ -119,7 +157,16 @@ impl Config {
             }
         }
         let mut bound = std::collections::HashSet::new();
+        let usage_file = match var("DIMO_CODE_USAGE_FILE").as_str() {
+            value if value.eq_ignore_ascii_case("off") => None,
+            "" => paths().ok().map(|(home, _)| home.join("usage.jsonl")),
+            path => Some(PathBuf::from(path)),
+        };
         for p in &mut c.providers {
+            if p.aux_model.is_none() {
+                p.aux_model = c.aux_model.clone();
+            }
+            p.usage_file = usage_file.clone();
             use Protocol::*;
             let (prefix, base) = match p.protocol {
                 OpenaiResponses | OpenaiCompatible => ("OPENAI", "https://api.openai.com/v1"),
