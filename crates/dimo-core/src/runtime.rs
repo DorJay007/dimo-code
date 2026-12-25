@@ -130,7 +130,10 @@ pub use ingress::{
     DEFAULT_FILE_READ_THRESHOLD_BYTES, DEFAULT_INGRESS_THRESHOLD_BYTES, IngressConfig,
     IngressOutcome,
 };
-pub use memory::DEFAULT_CONTEXT_SOFT_CAP_TOKENS;
+pub use memory::{
+    ContextProfile, DEFAULT_CONTEXT_SOFT_CAP_TOKENS, adaptive_context_soft_cap_tokens,
+    resolve_context_soft_cap_tokens,
+};
 pub use obs_store::{
     ObservationMeta, ObservationPointer, ObservationStore, READ_OBSERVATION_TOOL,
 };
@@ -239,6 +242,7 @@ impl Usage {
             .as_u64()
             .or_else(|| u["input_tokens_details"]["cache_creation_tokens"].as_u64())
             .or_else(|| u["cache_creation_input_tokens"].as_u64())
+            && (protocol == Anthropic || written > 0)
         {
             self.cache_write_tokens = Some(written);
         }
@@ -1239,7 +1243,7 @@ async fn run_active(
         // output at cadence >= 8 turns or post-compaction (never mutates any prior message!).
         let soft_cap_bytes = policy
             .context_soft_cap_tokens()
-            .unwrap_or(DEFAULT_CONTEXT_SOFT_CAP_TOKENS)
+            .unwrap_or_else(|| adaptive_context_soft_cap_tokens(turn.context_window))
             .saturating_mul(4);
         let ledger_snap = policy.constraint_ledger();
         let wf_snap = policy.workflow_snapshot();
@@ -1895,7 +1899,9 @@ impl TextProvider for Provider {
             }) && packed.original < stats.original
                 && !packed.compacted
             {
+                let pre_compact_original = stats.original;
                 packed.compacted = true;
+                packed.original = pre_compact_original;
                 packed.memory_rows = plan.cut;
                 packed.semantic = record["summary"].is_object();
                 request = candidate;
@@ -1903,6 +1909,9 @@ impl TextProvider for Provider {
                 prefix_parts = cand_prefix;
                 active_messages_override = Some(shorter);
                 intentional_reset = is_new_compaction;
+                if intentional_reset {
+                    t.policy.mark_intentional_cache_reset();
+                }
             }
         }
         // Offline Pre-Send PrefixDiffGuard: verify [system, tools, history_prefix] invariance!

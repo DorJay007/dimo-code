@@ -2581,17 +2581,21 @@ impl App {
             push_segment(vec![Span::styled(text, theme.fg(ctx_color))], false);
         }
 
-        // Priority 5: Token & Cache hit indicator (visible both during streaming and idle!)
-        let display_usage = if self.usage.input_tokens > 0 || self.usage.output_tokens > 0 {
-            self.usage
+        // Priority 5: Token & Cache hit indicator (clearly distinguish last HTTP vs turn/session total)
+        let (usage_label, display_usage) = if let Some(last) = self.last_http_usage
+            && (last.input_tokens > 0 || last.output_tokens > 0)
+        {
+            ("末次", last)
+        } else if self.usage.input_tokens > 0 || self.usage.output_tokens > 0 {
+            ("本轮", self.usage)
         } else {
-            self.session_usage
+            ("累计", self.session_usage)
         };
         let usage_text = format_usage_brief(&display_usage);
         if !usage_text.is_empty() {
             push_segment(
                 vec![Span::styled(
-                    format!("  ·  {usage_text}"),
+                    format!("  ·  {usage_label} {usage_text}"),
                     theme.fg(theme.muted),
                 )],
                 false,
