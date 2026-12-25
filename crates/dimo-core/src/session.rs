@@ -16,6 +16,7 @@ pub struct Store {
 pub struct History {
     pub id: String,
     pub cache_session_id: String,
+    pub workflow: Option<Value>,
     pub messages: Vec<Value>,
 }
 
@@ -115,6 +116,7 @@ impl Store {
         let mut messages = vec![];
         let mut meta = false;
         let mut cache_session_id = String::new();
+        let mut workflow = None;
         for line in BufReader::new(file).lines() {
             let line = line?;
             if line.trim().is_empty() {
@@ -135,6 +137,9 @@ impl Store {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&id)
                         .to_owned();
+                    if e["data"]["workflow"].is_object() {
+                        workflow = Some(e["data"]["workflow"].take());
+                    }
                     meta = true;
                 }
                 Some("message") => messages.push(e["data"].take()),
@@ -153,6 +158,7 @@ impl Store {
         Ok(History {
             id,
             cache_session_id,
+            workflow,
             messages,
         })
     }
@@ -173,15 +179,16 @@ impl Store {
             Ok(())
         };
         let cache_id = history.effective_cache_session_id(id);
-        append(
-            "meta",
-            &json!({
-                "sessionId": id,
-                "cacheSessionId": cache_id,
-                "cwd": self.cwd,
-                "parentSessionId": (!history.id.is_empty()).then_some(&history.id)
-            }),
-        )?;
+        let mut meta = json!({
+            "sessionId": id,
+            "cacheSessionId": cache_id,
+            "cwd": self.cwd,
+            "parentSessionId": (!history.id.is_empty()).then_some(&history.id)
+        });
+        if let Some(wf) = &history.workflow {
+            meta["workflow"] = wf.clone();
+        }
+        append("meta", &meta)?;
         for m in &history.messages {
             append("message", m)?;
         }
@@ -205,6 +212,7 @@ fn summaries_skip_corrupt_sessions_and_keep_unicode() -> Result<()> {
         &History {
             id: String::new(),
             cache_session_id: String::new(),
+            workflow: Some(json!({"phase":"execute","plan":{"steps":[{"id":"s1","title":"edit","status":"in_progress","files":["a.rs"]}]}})),
             messages: vec![
                 json!({"role":"user","content":"优化\n文档🌱"}),
                 json!({"role":"assistant","content":"ok"}),
@@ -230,6 +238,7 @@ fn summaries_skip_corrupt_sessions_and_keep_unicode() -> Result<()> {
     let reloaded = store.load(&branch_id)?;
     assert_eq!(reloaded.id, branch_id);
     assert_eq!(reloaded.cache_session_id, id);
+    assert_eq!(reloaded.workflow, branched.workflow);
     assert_eq!(reloaded.messages, branched.messages);
     Ok(())
 }

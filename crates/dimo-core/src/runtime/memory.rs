@@ -616,14 +616,24 @@ impl Provider {
                 usage,
             );
         }
-        let mut summary = None;
-        for model in self
+        let routed_aux = turn
+            .policy
+            .resolve_model(super::ModelRole::Auxiliary, turn.model)
+            .filter(|m| !m.trim().is_empty() && m != turn.model);
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(m) = routed_aux {
+            candidates.push(m);
+        } else if let Some(m) = self
             .aux_model
             .as_deref()
             .filter(|model| !model.trim().is_empty() && *model != turn.model)
-            .into_iter()
-            .chain(std::iter::once(turn.model))
         {
+            candidates.push(m.to_owned());
+        }
+        candidates.push(turn.model.to_owned());
+        let mut summary = None;
+        for model in &candidates {
+            let model = model.as_str();
             let mut output = String::new();
             let mut current = Usage::default();
             let timeout = turn.timeout.min(Duration::from_secs(30));
@@ -667,6 +677,8 @@ impl Provider {
                     .filter(valid_summary),
                 _ => None,
             };
+            turn.policy
+                .record_role_usage(super::ModelRole::Auxiliary, current);
             usage.accumulate(current);
             if summary.is_some() || turn.policy.ensure_active().is_err() {
                 break;

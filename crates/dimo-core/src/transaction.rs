@@ -79,6 +79,10 @@ pub struct EditValidationFailure {
     pub suggestion: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub convergence_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_failures: Option<Vec<EditValidationFailure>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_diagnostics: Option<Vec<crate::tools::post_edit::SyntaxDiagnostic>>,
     #[serde(skip)]
     source: Option<anyhow::Error>,
 }
@@ -98,6 +102,46 @@ impl EditValidationFailure {
             snippet: None,
             suggestion: "文件未写入。请先 read_file（或 read）核对最新内容、唯一原文和行锚点，再重试失败的分块。",
             convergence_hint: None,
+            file_failures: None,
+            syntax_diagnostics: None,
+            source: None,
+        }
+    }
+    fn precommit_syntax(diags: Vec<crate::tools::post_edit::SyntaxDiagnostic>) -> Self {
+        let first_path = diags
+            .first()
+            .map(|d| d.path.as_str())
+            .unwrap_or("事务组");
+        let mut failure = Self::new(first_path, "预提交语法校验失败，整组修改未落盘");
+        failure.kind = Some("precommit_syntax_error");
+        failure.closest_line = diags.first().map(|d| d.line);
+        failure.snippet = diags.first().map(|d| d.snippet.clone());
+        failure.syntax_diagnostics = Some(diags);
+        failure.suggestion = "整组文件均未写入（0 落盘）。请根据 syntaxDiagnostics 修复全部语法错误后再提交。";
+        failure
+    }
+    fn batch_failure(mut failures: Vec<Self>) -> Self {
+        if failures.len() == 1 {
+            return failures.pop().unwrap();
+        }
+        let mut primary = failures[0].clone_shallow();
+        primary.suggestion = "多文件事务组校验失败，所有文件均未写入（0 落盘）。请按 fileFailures 逐文件修复后再提交。";
+        primary.file_failures = Some(failures);
+        primary
+    }
+    fn clone_shallow(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            reason: self.reason.clone(),
+            kind: self.kind,
+            closest_line: self.closest_line,
+            match_count: self.match_count,
+            match_lines: self.match_lines.clone(),
+            snippet: self.snippet.clone(),
+            suggestion: self.suggestion,
+            convergence_hint: self.convergence_hint.clone(),
+            file_failures: None,
+            syntax_diagnostics: self.syntax_diagnostics.clone(),
             source: None,
         }
     }
@@ -210,10 +254,24 @@ impl std::fmt::Display for TransactionFailure {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileDiffStat {
+    path: String,
+    added_lines: usize,
+    removed_lines: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
     #[serde(default)]
     created_dirs: Vec<(String, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    file_hashes: std::collections::BTreeMap<String, (String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diff_stats: Vec<FileDiffStat>,
     workspace: String,
     state: State,
     changes: Vec<Change>,
@@ -351,10 +409,12 @@ impl Proposal {
         journal.inspect(&root, false)?;
         Ok(Self { root, journal })
     }
-    pub(crate) fn new(
+    pub(crate) fn new_with_options(
         root: &Path,
         versions: &std::collections::BTreeMap<String, String>,
         arguments: &Value,
+        strict_syntax: bool,
+        checkpoint_id: Option<String>,
     ) -> Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -375,13 +435,32 @@ impl Proposal {
         }
         let root = root.canonicalize()?;
         let workspace = digest(root.as_os_str().as_encoded_bytes());
-        let journal = Journal::from_edits(&root, workspace, request.changes)?;
+        let mut journal = Journal::from_edits(&root, workspace, request.changes)?;
+        let mut drift_failures = Vec::new();
         for change in &journal.changes {
-            ensure!(
-                versions[&change.path] == digest(change.before.as_bytes()),
-                EditValidationFailure::version_drift(&change.path, &change.before)
-            );
+            if versions[&change.path] != digest(change.before.as_bytes()) {
+                drift_failures.push(EditValidationFailure::version_drift(
+                    &change.path,
+                    &change.before,
+                ));
+            }
         }
+        if !drift_failures.is_empty() {
+            return Err(EditValidationFailure::batch_failure(drift_failures).into());
+        }
+        if strict_syntax {
+            let buffers: Vec<(String, String)> = journal
+                .changes
+                .iter()
+                .filter(|c| !c.deleted)
+                .map(|c| (c.path.clone(), c.after.clone()))
+                .collect();
+            let syntax_diags = crate::tools::post_edit::check_syntax_batch(&buffers);
+            if !syntax_diags.is_empty() {
+                return Err(EditValidationFailure::precommit_syntax(syntax_diags).into());
+            }
+        }
+        journal.checkpoint_id = checkpoint_id;
         Ok(Self { root, journal })
     }
 
@@ -392,6 +471,18 @@ impl Proposal {
             .filter(|change| !change.deleted)
             .map(|change| (change.path.clone(), change.after.clone()))
             .collect()
+    }
+
+    pub(crate) fn all_affected_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .journal
+            .changes
+            .iter()
+            .map(|change| change.path.clone())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
     }
 
     pub fn review(&self, home: &Path, approval: Option<&str>) -> Result<Value> {
@@ -471,6 +562,7 @@ impl Journal {
     fn from_steps(root: &Path, workspace: String, edits: Vec<Step>) -> Result<Self> {
         ensure!((1..=16).contains(&edits.len()), "每次事务需要 1–16 个文件");
         let mut changes = Vec::new();
+        let mut failures = Vec::new();
         for step in edits {
             let edit = match step {
                 Step::Edit(edit) => edit,
@@ -514,13 +606,20 @@ impl Journal {
                 }
             };
             let image = Target::open(root, &edit.path)?.read()?;
-            let after = edit
-                .apply(&image.text)
-                .map_err(|error| EditValidationFailure::apply(&edit.path, error))?;
-            ensure!(
-                after != image.text && after.len() <= LIMIT && !after.contains('\0'),
-                EditValidationFailure::new(&edit.path, "结果无变化、包含 NUL 或超过 1 MiB")
-            );
+            let after = match edit.apply(&image.text) {
+                Ok(text) => text,
+                Err(error) => {
+                    failures.push(EditValidationFailure::apply(&edit.path, error));
+                    continue;
+                }
+            };
+            if after == image.text || after.len() > LIMIT || after.contains('\0') {
+                failures.push(EditValidationFailure::new(
+                    &edit.path,
+                    "结果无变化、包含 NUL 或超过 1 MiB",
+                ));
+                continue;
+            }
             changes.push(Change {
                 created: false,
                 deleted: false,
@@ -530,8 +629,42 @@ impl Journal {
                 after,
             });
         }
+        if !failures.is_empty() {
+            return Err(EditValidationFailure::batch_failure(failures).into());
+        }
+        let mut file_hashes = std::collections::BTreeMap::new();
+        let mut diff_stats = Vec::with_capacity(changes.len());
+        for change in &changes {
+            file_hashes.insert(
+                change.path.clone(),
+                (
+                    digest(change.before.as_bytes()),
+                    digest(change.after.as_bytes()),
+                ),
+            );
+            let diff = similar::TextDiff::configure()
+                .timeout(Duration::from_millis(200))
+                .diff_lines(change.before.as_str(), change.after.as_str());
+            let mut added_lines = 0usize;
+            let mut removed_lines = 0usize;
+            for op in diff.iter_all_changes() {
+                match op.tag() {
+                    similar::ChangeTag::Insert => added_lines += 1,
+                    similar::ChangeTag::Delete => removed_lines += 1,
+                    similar::ChangeTag::Equal => {}
+                }
+            }
+            diff_stats.push(FileDiffStat {
+                path: change.path.clone(),
+                added_lines,
+                removed_lines,
+            });
+        }
         Ok(Self {
             created_dirs: Vec::new(),
+            checkpoint_id: None,
+            file_hashes,
+            diff_stats,
             workspace,
             state: State::Undone,
             changes,
@@ -556,6 +689,7 @@ impl Journal {
         let mut identities = HashSet::new();
         let mut paths = HashSet::new();
         let mut images = Vec::new();
+        let mut conflicts = Vec::new();
         for change in &self.changes {
             ensure!(
                 change.side(false) != change.side(true)
@@ -581,13 +715,16 @@ impl Journal {
             } else {
                 text == expected
             };
-            ensure!(
-                valid && image.as_ref().is_none_or(|live| live.mode == change.mode),
-                "{} 内容或权限冲突，未覆盖外部修改",
-                change.path
-            );
+            if !valid || image.as_ref().is_some_and(|live| live.mode != change.mode) {
+                conflicts.push(change.path.clone());
+            }
             images.push(image);
         }
+        ensure!(
+            conflicts.is_empty(),
+            "冲突文件 [{}] 内容或权限冲突，未覆盖外部修改",
+            conflicts.join(", ")
+        );
         Ok(images)
     }
 
@@ -868,7 +1005,28 @@ fn execute_inner(
             }
             diffs.push(patch);
         }
-        return Ok(json!({"operation":operation,"approval":token,"diffs":diffs}));
+        let precommit_buffers: Vec<(String, String)> = if forward {
+            journal
+                .changes
+                .iter()
+                .filter(|c| !c.deleted)
+                .map(|c| (c.path.clone(), c.after.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let syntax_diagnostics = crate::tools::post_edit::check_syntax_batch(&precommit_buffers);
+        let files_list: Vec<&str> = journal.changes.iter().map(|c| c.path.as_str()).collect();
+        return Ok(json!({
+            "operation": operation,
+            "approval": token,
+            "diffs": diffs,
+            "filesList": files_list,
+            "fileHashes": journal.file_hashes,
+            "diffStats": journal.diff_stats,
+            "checkpointId": journal.checkpoint_id,
+            "syntaxDiagnostics": syntax_diagnostics,
+        }));
     }
     ensure!(
         action != "preview" && approval == Some(&token),
@@ -889,7 +1047,16 @@ fn execute_inner(
             message,
         })
     })?;
-    Ok(json!({"id":id.to_string(),"state":journal.state,"files":images.len()}))
+    let files_list: Vec<&str> = journal.changes.iter().map(|c| c.path.as_str()).collect();
+    Ok(json!({
+        "id": id.to_string(),
+        "state": journal.state,
+        "files": images.len(),
+        "filesList": files_list,
+        "fileHashes": journal.file_hashes,
+        "diffStats": journal.diff_stats,
+        "checkpointId": journal.checkpoint_id,
+    }))
 }
 
 #[cfg(test)]

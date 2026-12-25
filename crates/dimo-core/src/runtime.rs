@@ -35,6 +35,38 @@ pub enum ExtendedDiagnostic {
         total_intercepted: u64,
         total_tokens_saved: u64,
     },
+    SubagentStart {
+        step: u32,
+        call_id: String,
+        model: String,
+        task_preview: String,
+    },
+    SubagentEnd {
+        step: u32,
+        call_id: String,
+        model: String,
+        status: String,
+        elapsed_ms: u64,
+        usage: Usage,
+    },
+    WorkflowPhase {
+        step: u32,
+        phase: TaskPhase,
+        steps_total: usize,
+        steps_completed: usize,
+        verify_attempts: u32,
+    },
+    VerifyResult {
+        step: u32,
+        attempt: u32,
+        passed: bool,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+    },
+    BudgetExceeded(BudgetExceeded),
+    RoleUsageSummary(RoleUsage),
 }
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::Eventsource;
@@ -49,12 +81,23 @@ pub use cache::{CacheProbeRound, cache_probe};
 mod diagnostics;
 mod guard;
 mod memory;
+mod router;
+mod subagent;
 mod telemetry;
 mod transport;
+mod workflow;
 pub use context::{ContextStats, InputBudget};
 use diagnostics::Attempt;
 pub(crate) use diagnostics::report;
 pub use diagnostics::{Detail, Diagnostic, FailedDraft, Observer, RequestError};
+pub use router::{BudgetExceeded, BudgetGuardrails, ModelRole, ModelRouter, RoleUsage};
+pub use subagent::{MAX_SUBAGENT_DEPTH, SUBAGENT_TOOL_NAME, SubagentConfig, SubagentReport};
+pub(crate) use subagent::{schema as subagent_schema, validate as validate_subagent_call};
+pub use workflow::{
+    PLAN_TOOL_NAME, PlanStep, StepStatus, TaskPhase, TaskPlan, VerifyConfig, VerifyOutcome,
+    WorkflowSnapshot,
+};
+pub(crate) use workflow::{schema as plan_schema, validate as validate_plan_call};
 
 pub enum Event<'a> {
     Start(u32),
@@ -71,7 +114,7 @@ pub enum Event<'a> {
     Usage(Usage),
 }
 
-#[derive(Default, Clone, Copy, serde::Serialize)]
+#[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub input_tokens: u64,
@@ -206,6 +249,9 @@ fn context_error(frame: &Value) -> bool {
 }
 
 pub trait TextProvider {
+    fn subagent_model<'a>(&'a self, turn: &Turn<'a>) -> &'a str {
+        turn.model
+    }
     fn remember_draft(&self, _draft: Option<&FailedDraft>) {}
     fn calibrated_budget(&self, turn: &Turn<'_>) -> InputBudget {
         turn.budget
@@ -300,6 +346,12 @@ async fn run_active(
     let mut bytes = 0;
     let mut budget = provider.calibrated_budget(&turn);
     let mut loop_guard = guard::LoopGuard::default();
+    let run_started = std::time::Instant::now();
+    let mut subagent_calls_used: u32 = 0;
+    let mut verify_attempts: u32 = policy
+        .workflow_snapshot()
+        .map(|wf| wf.verify_attempts)
+        .unwrap_or(0);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut staged = crate::transaction::Staging::default();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -307,6 +359,32 @@ async fn run_active(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut applied_edits = 0usize;
     for step in 1..=turn.max_turns {
+        if let Some(exceeded) = policy.budget_guardrails().check(
+            &policy.role_usage(),
+            run_started.elapsed(),
+            subagent_calls_used,
+        ) {
+            policy.diagnose(ExtendedDiagnostic::BudgetExceeded(exceeded.clone()));
+            policy.diagnose(ExtendedDiagnostic::RoleUsageSummary(policy.role_usage()));
+            if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Blocked) {
+                policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                    step,
+                    phase: snap.phase,
+                    steps_total: snap.plan.steps.len(),
+                    steps_completed: snap.completed_steps(),
+                    verify_attempts: snap.verify_attempts,
+                });
+            }
+            messages.retain(|message| message["stagedLocally"] != true);
+            messages.push(json!({
+                "role": "assistant",
+                "content": format!(
+                    "[预算守护已触发：{} ({}/{})，已优雅保存检查点并终止。]",
+                    exceeded.kind, exceeded.observed, exceeded.limit
+                )
+            }));
+            return Ok(messages);
+        }
         diagnostics::update(|trace| {
             trace.step = step;
             trace.attempt = 1;
@@ -388,6 +466,7 @@ async fn run_active(
         };
         if let Some(u) = usage {
             budget.observe(stats.used, u.input_tokens);
+            policy.record_role_usage(policy.cache_role(), u);
             total.accumulate(u);
             emit(Event::Usage(total))?;
         }
@@ -410,6 +489,112 @@ async fn run_active(
                 ensure!(!text.is_empty(), "未收到文本回答");
                 text
             };
+
+            // Optional Verify state-machine loop (strictly permission-gated & append-only).
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if applied_edits > 0
+                && policy.can_run_verify_command()
+                && let Some(verify_cfg) = policy.verify_config().cloned()
+            {
+                if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Verify) {
+                    policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                        step,
+                        phase: snap.phase,
+                        steps_total: snap.plan.steps.len(),
+                        steps_completed: snap.completed_steps(),
+                        verify_attempts: snap.verify_attempts,
+                    });
+                }
+                let outcome = workflow::run_verify_command(&policy, &verify_cfg).await?;
+                verify_attempts += 1;
+                let _ = policy.update_workflow(|wf| {
+                    wf.verify_attempts = verify_attempts;
+                    wf.last_verify_passed = Some(outcome.passed);
+                    wf.last_verify_summary = Some(outcome.summary.clone());
+                });
+                policy.diagnose(ExtendedDiagnostic::VerifyResult {
+                    step,
+                    attempt: verify_attempts,
+                    passed: outcome.passed,
+                    exit_code: outcome.exit_code,
+                    timed_out: outcome.timed_out,
+                    raw_bytes: outcome.raw_bytes,
+                    compressed_bytes: outcome.compressed_bytes,
+                });
+                if outcome.passed {
+                    if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Completed)
+                    {
+                        policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                            step,
+                            phase: snap.phase,
+                            steps_total: snap.plan.steps.len(),
+                            steps_completed: snap.completed_steps(),
+                            verify_attempts: snap.verify_attempts,
+                        });
+                    }
+                    policy.diagnose(ExtendedDiagnostic::RoleUsageSummary(policy.role_usage()));
+                    messages.retain(|message| message["stagedLocally"] != true);
+                    messages.push(json!({"role":"assistant","content":final_text}));
+                    return Ok(messages);
+                }
+                if verify_attempts <= verify_cfg.max_retries && step < turn.max_turns {
+                    if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Execute) {
+                        policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                            step,
+                            phase: snap.phase,
+                            steps_total: snap.plan.steps.len(),
+                            steps_completed: snap.completed_steps(),
+                            verify_attempts: snap.verify_attempts,
+                        });
+                    }
+                    messages.push(json!({"role":"assistant","content":final_text}));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "[Verify attempt {verify_attempts}/{} failed (exit={:?}, timed_out={})]\n{}\nPlease diagnose and fix the failure using targeted edits, then finish to re-verify.",
+                            verify_cfg.max_retries + 1,
+                            outcome.exit_code,
+                            outcome.timed_out,
+                            outcome.summary
+                        )
+                    }));
+                    continue;
+                }
+                if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Blocked) {
+                    policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                        step,
+                        phase: snap.phase,
+                        steps_total: snap.plan.steps.len(),
+                        steps_completed: snap.completed_steps(),
+                        verify_attempts: snap.verify_attempts,
+                    });
+                }
+                policy.diagnose(ExtendedDiagnostic::RoleUsageSummary(policy.role_usage()));
+                messages.retain(|message| message["stagedLocally"] != true);
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": format!(
+                        "{final_text}\n\n[Verify blocked after {verify_attempts} attempt(s): {}]",
+                        outcome.summary
+                    )
+                }));
+                return Ok(messages);
+            }
+
+            if let Ok(snap) = policy.update_workflow(|wf| {
+                if wf.phase != TaskPhase::Blocked {
+                    wf.phase = TaskPhase::Completed;
+                }
+            }) {
+                policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                    step,
+                    phase: snap.phase,
+                    steps_total: snap.plan.steps.len(),
+                    steps_completed: snap.completed_steps(),
+                    verify_attempts: snap.verify_attempts,
+                });
+            }
+            policy.diagnose(ExtendedDiagnostic::RoleUsageSummary(policy.role_usage()));
             messages.retain(|message| message["stagedLocally"] != true);
             messages.push(json!({"role":"assistant","content":final_text}));
             return Ok(messages);
@@ -497,6 +682,7 @@ async fn run_active(
             staged = crate::transaction::Staging::default();
             corrections = 0;
             let modified_files = proposal.modified_files();
+            let all_affected_paths = proposal.all_affected_paths();
             for call in &calls {
                 emit(Event::Tool(call, false))?;
             }
@@ -509,15 +695,29 @@ async fn run_active(
                         .collect();
                     if policy.project_edits() {
                         policy
-                            .record_self_edit_revisions(&messages, &modified_paths)
+                            .record_self_edit_revisions(&messages, &all_affected_paths)
                             .await?;
                     } else {
                         policy.refresh_editable_snapshots()?;
                         let _ = policy
-                            .record_self_edit_revisions(&messages, &modified_paths)
+                            .record_self_edit_revisions(&messages, &all_affected_paths)
                             .await;
                     }
-                    loop_guard.on_files_modified(&modified_paths);
+                    loop_guard.on_files_modified(&all_affected_paths);
+                    if let Ok(snap) = policy.update_workflow(|wf| {
+                        if wf.phase == TaskPhase::Plan {
+                            wf.phase = TaskPhase::Execute;
+                        }
+                        wf.record_modified_files(&all_affected_paths);
+                    }) {
+                        policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                            step,
+                            phase: snap.phase,
+                            steps_total: snap.plan.steps.len(),
+                            steps_completed: snap.completed_steps(),
+                            verify_attempts: snap.verify_attempts,
+                        });
+                    }
                     let syntax_diagnostics =
                         crate::tools::post_edit::check_syntax_batch(&modified_files);
                     let check_diagnostics =
@@ -621,6 +821,40 @@ async fn run_active(
                 }
             }
         }
+        // Check subagent budget BEFORE appending tool calls if any `delegate_explore` is requested.
+        let subagent_requested: u32 = calls
+            .iter()
+            .filter(|call| call.name == SUBAGENT_TOOL_NAME)
+            .count() as u32;
+        if subagent_requested > 0 {
+            ensure!(policy.subagents_enabled(), "未授权的工具");
+            if let Some(exceeded) = policy.budget_guardrails().check_subagent_slot(
+                &policy.role_usage(),
+                run_started.elapsed(),
+                subagent_calls_used.saturating_add(subagent_requested),
+            ) {
+                policy.diagnose(ExtendedDiagnostic::BudgetExceeded(exceeded.clone()));
+                policy.diagnose(ExtendedDiagnostic::RoleUsageSummary(policy.role_usage()));
+                if let Ok(snap) = policy.update_workflow(|wf| wf.phase = TaskPhase::Blocked) {
+                    policy.diagnose(ExtendedDiagnostic::WorkflowPhase {
+                        step,
+                        phase: snap.phase,
+                        steps_total: snap.plan.steps.len(),
+                        steps_completed: snap.completed_steps(),
+                        verify_attempts: snap.verify_attempts,
+                    });
+                }
+                messages.retain(|message| message["stagedLocally"] != true);
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": format!(
+                        "[预算守护已触发：{} ({}/{})，已阻止继续派生子代理并优雅终止。]",
+                        exceeded.kind, exceeded.observed, exceeded.limit
+                    )
+                }));
+                return Ok(messages);
+            }
+        }
         ensure!(step < turn.max_turns, "已达到最大模型轮数");
         let mut overhead = serde_json::to_vec(&text)?.len() + 64;
         for call in &calls {
@@ -639,20 +873,49 @@ async fn run_active(
         let limit = budget.limit(stats.input_tokens_limit);
         let remaining = (limit.saturating_sub(stats.pinned + overhead) / 2)
             .min((limit / 3).max(calls.len() * 512));
-        let mut intercepted: Vec<Option<Value>> = Vec::with_capacity(calls.len());
+
+        enum Slot {
+            Ready(Value, bool),
+            Subagent,
+            Live,
+        }
+        let mut slots: Vec<Slot> = Vec::with_capacity(calls.len());
+        let mut subagent_calls: Vec<Call> = Vec::new();
         let mut live_calls: Vec<Call> = Vec::new();
-        let mut live_indices: Vec<usize> = Vec::new();
-        for (idx, call) in calls.iter().enumerate() {
-            if let Some(msg) = loop_guard.intercept(step, &policy, call) {
+        for call in &calls {
+            if call.name == PLAN_TOOL_NAME {
+                ensure!(policy.workflow_enabled(), "未授权的工具");
+                emit(Event::Tool(call, false))?;
+                let msg = workflow::apply_update(&policy, call, step)?;
+                emit(Event::Tool(call, true))?;
+                slots.push(Slot::Ready(msg, true));
+            } else if call.name == SUBAGENT_TOOL_NAME {
+                emit(Event::Tool(call, false))?;
+                subagent_calls.push(call.clone());
+                slots.push(Slot::Subagent);
+            } else if let Some(msg) = loop_guard.intercept(step, &policy, call) {
                 emit(Event::Tool(call, false))?;
                 emit(Event::Tool(call, true))?;
-                intercepted.push(Some(msg));
+                slots.push(Slot::Ready(msg, true));
             } else {
-                intercepted.push(None);
                 live_calls.push(call.clone());
-                live_indices.push(idx);
+                slots.push(Slot::Live);
             }
         }
+
+        let subagent_results = if subagent_calls.is_empty() {
+            Vec::new()
+        } else {
+            subagent_calls_used = subagent_calls_used.saturating_add(subagent_calls.len() as u32);
+            let (sub_res, sub_usage) =
+                subagent::run_batch(provider, &turn, &policy, &subagent_calls, step).await?;
+            for call in &subagent_calls {
+                emit(Event::Tool(call, true))?;
+            }
+            total.accumulate(sub_usage);
+            emit(Event::Usage(total))?;
+            sub_res
+        };
         let live_results = if live_calls.is_empty() {
             Vec::new()
         } else {
@@ -662,15 +925,24 @@ async fn run_active(
                 })
                 .await?
         };
+
         let mut was_intercepted = vec![false; calls.len()];
         let mut results: Vec<Value> = Vec::with_capacity(calls.len());
+        let mut sub_iter = subagent_results.into_iter();
         let mut live_iter = live_results.into_iter();
-        for (idx, slot) in intercepted.into_iter().enumerate() {
-            if let Some(msg) = slot {
-                was_intercepted[idx] = true;
-                results.push(msg);
-            } else {
-                results.push(live_iter.next().expect("live result matches call index"));
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                Slot::Ready(msg, intercepted_flag) => {
+                    was_intercepted[idx] = intercepted_flag;
+                    results.push(msg);
+                }
+                Slot::Subagent => {
+                    was_intercepted[idx] = true;
+                    results.push(sub_iter.next().expect("subagent result matches call index"));
+                }
+                Slot::Live => {
+                    results.push(live_iter.next().expect("live result matches call index"));
+                }
             }
         }
         let base_message_index = messages.len();
@@ -883,6 +1155,7 @@ impl Provider {
             OpenaiResponses => {
                 if cache_enabled && !body.contains_key("prompt_cache_key") {
                     let prefix = json!([
+                        t.policy.cache_role().as_str(),
                         t.policy.cache_session_id(),
                         self.id,
                         t.model,
@@ -1035,6 +1308,12 @@ impl Provider {
 }
 
 impl TextProvider for Provider {
+    fn subagent_model<'a>(&'a self, turn: &Turn<'a>) -> &'a str {
+        self.subagent_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(turn.model)
+    }
     fn remember_draft(&self, draft: Option<&FailedDraft>) {
         if let Ok(mut slot) = self.draft.lock() {
             *slot = draft.cloned();

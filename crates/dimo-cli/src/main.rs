@@ -443,7 +443,7 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
             }
             Command::Doctor { cache: true } => unreachable!(),
             _ => {
-                json!({"providers":providers,"defaultProviderId":cfg.default_provider_id,"defaultModel":cfg.default_model,"auxModel":cfg.aux_model,"thinking":cfg.thinking,"timeoutMs":cfg.timeout_ms})
+                json!({"providers":providers,"defaultProviderId":cfg.default_provider_id,"defaultModel":cfg.default_model,"auxModel":cfg.aux_model,"subagentModel":cfg.subagent_model,"thinking":cfg.thinking,"timeoutMs":cfg.timeout_ms})
             }
         };
         writeln!(out, "{}", serde_json::to_string_pretty(&data)?)?;
