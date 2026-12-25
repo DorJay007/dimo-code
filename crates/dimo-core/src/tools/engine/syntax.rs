@@ -20,7 +20,7 @@ pub(super) struct Def {
     pub scope: String,
 }
 
-fn language(ext: &str) -> Option<Language> {
+pub(crate) fn language(ext: &str) -> Option<Language> {
     Some(
         match ext {
             "rs" => tree_sitter_rust::LANGUAGE,

@@ -643,3 +643,87 @@ async fn auto_approved_proposals_continue_across_multiple_files_and_preserve_und
     policy.revoke();
     Ok(())
 }
+
+#[test]
+fn edit_validation_failure_reports_structured_anchor_and_drift_diagnostics() -> Result<()> {
+    use crate::tools::{Mode, Policy};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("sample.rs");
+    fs::write(
+        &path,
+        "fn alpha() -> i32 {\n    let value = 10;\n    value + 1\n}\n",
+    )?;
+    let paths = ["sample.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths)?;
+    policy.enable_edit_proposals(&paths)?;
+
+    // 1. Stale anchor returns kind=stale_anchor, closest_line=2, and fresh line#hash snippet
+    let stale_err = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "sample.rs",
+                "edits": [{"op": "replace", "start_anchor": "2#zz", "content": "    let value = 20;"}]
+            }]
+        }))
+        .err()
+        .unwrap();
+    let stale = stale_err.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(stale.kind, Some("stale_anchor"));
+    assert_eq!(stale.closest_line, Some(2));
+    let expected_hash = format!("2#{}|", hash("    let value = 10;"));
+    assert!(
+        stale.snippet.as_deref().unwrap().contains(&expected_hash),
+        "snippet={:?}",
+        stale.snippet
+    );
+
+    // 2. Out-of-range anchor returns kind=anchor_out_of_range and last valid line snippet
+    let oor_err = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "sample.rs",
+                "edits": [{"op": "replace", "start_anchor": "99#00", "content": "x"}]
+            }]
+        }))
+        .err()
+        .unwrap();
+    let oor = oor_err.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(oor.kind, Some("anchor_out_of_range"));
+    assert_eq!(oor.closest_line, Some(4));
+
+    // 3. Fuzzy near-miss returns kind=not_found with closest_line pointing to the closest line
+    let fuzzy_err = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "sample.rs",
+                "old_str": "let value = 999;",
+                "new_str": "let value = 20;"
+            }]
+        }))
+        .err()
+        .unwrap();
+    let fuzzy = fuzzy_err.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(fuzzy.kind, Some("not_found"));
+    assert_eq!(fuzzy.closest_line, Some(2));
+    assert!(fuzzy.snippet.as_deref().unwrap().contains("2#"));
+
+    // 4. Version drift when file changed on disk returns kind=version_drift
+    fs::write(
+        &path,
+        "fn alpha() -> i32 {\n    let value = 10;\n    value + 99\n}\n",
+    )?;
+    let drift_err = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "sample.rs",
+                "old_str": "let value = 10;",
+                "new_str": "let value = 20;"
+            }]
+        }))
+        .err()
+        .unwrap();
+    let drift = drift_err.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(drift.kind, Some("version_drift"));
+    assert!(drift.snippet.is_some());
+    Ok(())
+}

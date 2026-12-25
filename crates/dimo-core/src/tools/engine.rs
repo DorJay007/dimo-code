@@ -2,7 +2,7 @@
 mod outline;
 mod rank;
 pub(super) mod store;
-mod syntax;
+pub(crate) mod syntax;
 mod vector;
 #[cfg(test)]
 mod performance {

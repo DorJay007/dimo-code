@@ -47,6 +47,22 @@ impl Policy {
         let (_, revision) = worker
             .submit(None, paths.values().map(|path| path.to_string()).collect())
             .await?;
+        let self_edit_clean = self
+            .turn_project_revisions
+            .lock()
+            .ok()
+            .is_some_and(|guard| {
+                guard.expected_live.as_deref() == Some(revision.project.as_str())
+                    && history.iter().filter(|m| project_result(m)).all(|m| {
+                        m["projectRevision"] == revision.project
+                            || m["projectRevision"]
+                                .as_str()
+                                .is_some_and(|rev| guard.accepted_prior.contains(rev))
+                    })
+            });
+        if self_edit_clean {
+            return Ok((Cow::Borrowed(history), 0));
+        }
         let stale = |message: &Value| {
             project_result(message) && message["projectRevision"] != revision.project
         };
@@ -95,8 +111,25 @@ impl Policy {
         if project_results.peek().is_some() {
             let worker = self.project.as_ref().context("未授权项目上下文")?;
             let (_, revision) = worker.submit(None, Vec::new()).await?;
+            let (expected_live_matches, accepted_prior) = self
+                .turn_project_revisions
+                .lock()
+                .ok()
+                .map(|guard| {
+                    (
+                        guard.expected_live.as_deref() == Some(revision.project.as_str()),
+                        guard.accepted_prior.clone(),
+                    )
+                })
+                .unwrap_or_default();
             ensure!(
-                project_results.all(|message| message["projectRevision"] == revision.project),
+                project_results.all(|message| {
+                    message["projectRevision"] == revision.project
+                        || (expected_live_matches
+                            && message["projectRevision"]
+                                .as_str()
+                                .is_some_and(|rev| accepted_prior.contains(rev)))
+                }),
                 "项目索引范围或内容已变化，或旧会话缺少版本，请新建会话"
             );
         }
