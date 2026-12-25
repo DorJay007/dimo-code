@@ -1,0 +1,3208 @@
+use dimo_core::{
+    config::Provider,
+    runtime::{self, Detail, Diagnostic, FailedDraft, RequestError, Turn},
+    tools::{Call, Mode, Policy},
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const COMPLETE: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n";
+
+struct Run {
+    result: anyhow::Result<Vec<Value>>,
+    diagnostics: Vec<Diagnostic>,
+    requests: Vec<Value>,
+}
+impl Run {
+    fn failure(&self) -> &RequestError {
+        let error = self.result.as_ref().unwrap_err();
+        assert!(!format!("{error:?}").contains("SECRET"));
+        let typed = error.downcast_ref::<RequestError>().unwrap();
+        assert!(typed.request_bytes > 0);
+        assert_eq!(typed.step, 1);
+        typed
+    }
+}
+
+async fn relay(replies: Vec<(u16, &str)>, config: Value) -> Run {
+    let replies: Vec<_> = replies
+        .into_iter()
+        .map(|(status, body)| (status, body.to_owned()))
+        .collect();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut requests = vec![];
+        listener.set_nonblocking(true).unwrap();
+        for (status, body) in replies {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing request");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; size];
+            reader.read_exact(&mut request).unwrap();
+            requests.push(serde_json::from_slice(&request).unwrap());
+            if status == 0 {
+                continue;
+            }
+            if status == 1 {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            write!(stream,"HTTP/1.1 {status} response\r\nConnection: close\r\nRetry-After: 0\r\nx-request-id: req-23\r\nContent-Type: text/event-stream\r\n\r\n{body}").unwrap();
+            if body == "idle" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        requests
+    });
+    let mut settings = json!({"id":"test","type":"openai_responses","apiKey":"SECRET","baseUrl":format!("http://{address}")});
+    settings
+        .as_object_mut()
+        .unwrap()
+        .extend(config.as_object().unwrap().clone());
+    let provider: Provider = serde_json::from_value(settings).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let doc = root.path().join("README.md");
+    let source = format!("# Old\n{}", "正文🌱\n".repeat(12000));
+    if config["testProject"] == true || config["nativeTools"] == true {
+        std::fs::write(&doc, &source).unwrap();
+        policy.configure_retrieval(true, true, home.path()).unwrap();
+        policy.enable_project_files().unwrap();
+    }
+    let mut messages = vec![
+        json!({"role":"user","content":"old"}),
+        json!({"role":"assistant","content":"文档".repeat(700)}),
+        json!({"role":"user","content":"SECRET 优化文档"}),
+    ];
+    if config["fresh"] == true {
+        messages.drain(..2);
+    }
+    if config["longHistory"] == true {
+        messages[1]["content"] = json!("long history ".repeat(4000));
+        policy.enable_history_slices(2).unwrap();
+    }
+    let turn = Turn {
+        policy: &policy,
+        messages: &messages,
+        model: "gpt-6.3-astra",
+        thinking: "off",
+        system: "test",
+        max_turns: 5,
+        context_window: if config["longHistory"] == true {
+            16000
+        } else {
+            128000
+        },
+        budget: Default::default(),
+        timeout: Duration::from_secs(3),
+    };
+    let events = Arc::new(Mutex::new(vec![]));
+    let mut proposals = 0;
+    let result = if config["probe"] == true {
+        runtime::cache_probe(&provider, "demo", Duration::from_secs(3))
+            .await
+            .map(|rounds| vec![json!(rounds)])
+    } else {
+        let sink = events.clone();
+        runtime::run_observed(
+            &provider,
+            turn,
+            |event| {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let runtime::Event::Proposal(proposal) = event {
+                    proposals += 1;
+                    let preview = proposal.preview(home.path())?;
+                    assert!(preview.files[0].after.starts_with("# New"));
+                }
+                Ok(())
+            },
+            Some(Arc::new(move |event| sink.lock().unwrap().push(event))),
+        )
+        .await
+    };
+    assert_eq!(provider.take_failed_draft().is_some(), result.is_err());
+    assert!(provider.take_failed_draft().is_none());
+    if config["testProject"] == true {
+        assert_eq!(std::fs::read_to_string(doc).unwrap(), source);
+        assert_eq!(proposals, usize::from(result.is_ok()));
+    }
+    let diagnostics = Arc::try_unwrap(events)
+        .unwrap_or_else(|_| panic!())
+        .into_inner()
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&diagnostics)
+            .unwrap()
+            .contains("SECRET")
+    );
+    Run {
+        result,
+        diagnostics,
+        requests: server.join().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn responses_cache_creation_is_not_a_read_or_extra_input() {
+    let body = COMPLETE.replace("\"cached_tokens\":0", "\"cache_creation_tokens\":64");
+    let run = relay(vec![(200, &body)], json!({})).await;
+    run.result.unwrap();
+    assert!(run.diagnostics.iter().any(|event| matches!(
+        event.detail,
+        Detail::Usage { usage } if !usage.cache_reported && usage.input_tokens == 100
+            && usage.cache_write_tokens == Some(64)
+    )));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn long_document_tool_roundtrip_stage_and_disconnect() {
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]}})
+        )
+    };
+    let read = call("read-1", "read_file", json!({"path":"README.md"}));
+    let repeat = call("read-2", "read_file", json!({"path":"README.md"}));
+    let stage = call(
+        "edit-1",
+        "propose_edits",
+        json!({"stage":true,"changes":[{"path":"README.md","old_str":"# Old","new_str":format!("# New {}","新".repeat(3000))}]}),
+    );
+    let finish = call("edit-2", "propose_edits", json!({"changes":[]}));
+    let miss = call(
+        "bad-edit",
+        "propose_edits",
+        json!({"changes":[{"path":"README.md","old_str":"not-found","new_str":"fix"}]}),
+    );
+    let recovered = relay(
+        vec![(200, &read), (200, &miss), (200, &stage), (200, &finish)],
+        json!({"testProject":true}),
+    )
+    .await;
+    let history = recovered.result.unwrap();
+    assert!(!json!(history).to_string().contains("bad-edit"));
+    assert!(recovered.requests[2].to_string().contains("未找到原文"));
+    assert!(!recovered.requests[2].to_string().contains("not-found"));
+    assert!(recovered.requests[2].to_string().contains("请先 read_file"));
+    for cache in [true, false] {
+        let run = relay(
+            vec![(200, &read), (200, &repeat), (200, &stage), (200, &finish)],
+            json!({"promptCache":cache,"fresh":cache,"testProject":true}),
+        )
+        .await;
+        let history = run.result.unwrap();
+        assert!(!json!(history).to_string().contains("# New"));
+        assert!(run.requests[1].to_string().len() > 90000);
+        if cache {
+            let first = &run.requests[0];
+            assert_eq!(first["input"][0]["role"], "developer");
+            for request in &run.requests[1..] {
+                assert_eq!(request["prompt_cache_key"], first["prompt_cache_key"]);
+                assert_eq!(request["tools"], first["tools"]);
+                assert!(
+                    request["input"]
+                        .as_array()
+                        .unwrap()
+                        .starts_with(first["input"].as_array().unwrap())
+                );
+            }
+        }
+        assert!(
+            run.requests
+                .iter()
+                .all(|request| request["prompt_cache_key"].is_string() == cache
+                    && !request.to_string().contains("# New"))
+        );
+        assert!(run.diagnostics.iter().any(|event|matches!(&event.detail,Detail::ToolState{call_id,state:"completed",local_cache_hit:true,truncated:true,next_offset:Some(_),..} if call_id=="read-2")));
+    }
+    let run = relay(
+        vec![(200, &read), (0, "")],
+        json!({"testProject":true,"maxRetries":0}),
+    )
+    .await;
+    let error = run.result.unwrap_err();
+    let failure = error.downcast_ref::<RequestError>().unwrap();
+    assert_eq!((failure.step, failure.stage), (2, "send"));
+    assert!(failure.request_bytes > 90000);
+}
+
+#[tokio::test]
+async fn aux_summary_fallback_preserves_archive() {
+    let summary = COMPLETE.replace(
+        "\"delta\":\"ok\"",
+        r#""delta":"{\"goals\":[],\"decisions\":[],\"constraints\":[],\"pending\":[]}""#,
+    );
+    let run = relay(
+        vec![(200, COMPLETE), (200, &summary), (200, COMPLETE)],
+        json!({"auxModel":"small","longHistory":true}),
+    )
+    .await;
+    run.result.unwrap();
+    assert_eq!(run.requests[0]["model"], "small");
+    assert_eq!(run.requests[1]["model"], "gpt-6.3-astra");
+    assert!(run.requests[2].to_string().contains("history_slice_handle"));
+}
+
+#[tokio::test]
+async fn probe_and_native_tools() {
+    let hit = COMPLETE.replace("\"cached_tokens\":0", "\"cached_tokens\":80");
+    let run = relay(vec![(200, COMPLETE), (200, &hit)], json!({"probe":true})).await;
+    assert_eq!(run.requests[0], run.requests[1]);
+    let rounds = run.result.unwrap();
+    assert_eq!(rounds[0][0]["hit"], false);
+    assert_eq!(rounds[0][1]["hit"], true);
+    assert!(rounds[0][1]["ttftMs"].is_number());
+    let frames = |parts: Vec<Value>| {
+        parts
+            .into_iter()
+            .map(|part| format!("data: {part}\n\n"))
+            .collect::<String>()
+    };
+    let claude = frames(vec![
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c","name":"file_outline","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"partial_json":"{\"path\":\"README.md\"}"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let text = frames(vec![
+        json!({"type":"content_block_delta","delta":{"text":"OK"}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let run = relay(
+        vec![(200, &claude), (200, &text)],
+        json!({"nativeTools":true,"type":"anthropic"}),
+    )
+    .await;
+    run.result.unwrap();
+    assert_eq!(
+        run.requests[0]["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(run.requests[1].to_string().contains("tool_use_id"));
+    let gemini = frames(vec![
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"file_outline","args":{"path":"README.md"}},"thoughtSignature":"signature"}]},"finishReason":"STOP"}]}),
+    ]);
+    let text = frames(vec![
+        json!({"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}),
+    ]);
+    let run = relay(
+        vec![(200, &gemini), (200, &text)],
+        json!({"nativeTools":true,"type":"gemini_ai_studio"}),
+    )
+    .await;
+    run.result.unwrap();
+    let payload = run.requests[1].to_string();
+    assert!(payload.contains("thoughtSignature") && payload.contains("functionResponse"));
+}
+
+#[tokio::test]
+async fn retry_budget_not_multiplied_and_partial_sse_never_replayed() {
+    let run = relay(vec![(429, ""), (413, "")], json!({})).await;
+    assert_eq!(run.failure().attempt, 2);
+    let body = "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\"}}}\n\n";
+    let run = relay(vec![(200, body)], json!({"testProject":true})).await;
+    assert_eq!(run.failure().code, "contextRejected");
+    assert!(run.failure().partial);
+}
+
+#[tokio::test]
+async fn dropped_before_headers_does_not_replay_post() {
+    let run = relay(vec![(0, "")], json!({"maxRetries": 0})).await;
+    assert_eq!(run.failure().stage, "send");
+    assert_eq!(run.failure().code, "earlyEof");
+    assert_eq!(run.failure().attempt, 1);
+    assert_eq!(
+        run.failure().request_bytes,
+        run.requests[0].to_string().len()
+    );
+}
+
+#[tokio::test]
+async fn invalid_header_is_build_error() {
+    let run = relay(vec![], json!({"headers":{"x-invalid":"SECRET\n"}})).await;
+    assert_eq!(run.failure().stage, "build");
+}
+
+#[tokio::test]
+async fn distinct_first_response_and_idle_timeout() {
+    for (status, config, expected) in [
+        (
+            1,
+            json!({"firstResponseMs": 60, "maxRetries": 0}),
+            "firstResponseTimeout",
+        ),
+        (200, json!({"streamIdleMs": 60}), "idleTimeout"),
+    ] {
+        let run = relay(vec![(status, "idle")], config).await;
+        assert_eq!(run.failure().code, expected);
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_retries_once_and_reports_usage() {
+    let run = relay(vec![(429, "SECRET"), (200, COMPLETE)], json!({})).await;
+    assert!(run.result.is_ok());
+    assert_eq!(run.requests[0], run.requests[1]);
+    assert!(run.diagnostics.iter().any(|event|event.attempt==2 && matches!(event.detail,Detail::Usage{usage} if usage.cache_reported && usage.cached_tokens==0)));
+    let run = relay(vec![(429, ""), (429, "")], json!({})).await;
+    assert_eq!(run.failure().attempt, 2);
+}
+
+#[tokio::test]
+async fn context_rejection_reduces_body() {
+    let run = relay(vec![(413, ""), (200, COMPLETE)], json!({})).await;
+    assert!(run.result.is_ok());
+    assert!(run.requests[1].to_string().len() < run.requests[0].to_string().len());
+}
+
+#[tokio::test]
+async fn ambiguous_server_failure_or_quota_is_not_replayed() {
+    for status in [401, 429, 500, 502, 503, 504] {
+        let run = relay(
+            vec![(
+                status,
+                r#"{"error":{"code":"insufficient_quota","message":"SECRET"}}"#,
+            )],
+            json!({}),
+        )
+        .await;
+        assert_eq!(run.failure().status, Some(status));
+        assert_eq!(run.failure().request_id.as_deref(), Some("req-23"));
+        assert!(!run.failure().retryable);
+    }
+}
+
+#[tokio::test]
+async fn partial_text_retained_only_in_private_draft() {
+    let run = relay(
+        vec![(
+            200,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"SECRET\"}\n\n",
+        )],
+        json!({}),
+    )
+    .await;
+    assert!(run.failure().partial);
+    let error = run.result.unwrap_err();
+    let draft = error.downcast_ref::<FailedDraft>().unwrap();
+    assert_eq!(draft.partial_text, "SECRET");
+    assert_eq!(draft.transaction_state, "notApplied");
+}
+
+#[tokio::test]
+async fn incomplete_and_malformed_frames() {
+    for (body, code) in [
+        (
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+            "max_output_tokens",
+        ),
+        ("data: SECRET\n\n", "invalidJson"),
+    ] {
+        let run = relay(vec![(200, body)], json!({})).await;
+        assert_eq!(run.failure().code, code);
+    }
+}
+
+#[test]
+fn edit_arguments_have_separate_limit() {
+    for size in [8193, 131071, 131072, 131073] {
+        let args = format!("{{\"path\":\"中{}\"}}", "x".repeat(size - 14));
+        assert_eq!(
+            Call::parse("id", "propose_edits", &args).is_ok(),
+            size <= 131072
+        );
+    }
+}
+
+#[test]
+fn ordinary_arguments_count_utf8_bytes() {
+    for size in [8191, 8192, 8193] {
+        let args = format!("{{\"path\":\"中{}\"}}", "x".repeat(size - 14));
+        assert_eq!(args.len(), size);
+        assert_eq!(Call::parse("id", "read", &args).is_ok(), size <= 8192);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn spawn_raw_mock_responses(
+    replies: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Vec<Vec<u8>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut raw_requests = Vec::new();
+        listener.set_nonblocking(true).unwrap();
+        for body in replies {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing request");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse().unwrap();
+                }
+            }
+            let mut req = vec![0u8; size];
+            reader.read_exact(&mut req).unwrap();
+            raw_requests.push(req);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+        raw_requests
+    });
+    (address, server)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_strict_append_only_prefix(raw_requests: &[Vec<u8>]) {
+    assert!(raw_requests.len() >= 4, "expected at least 4 rounds");
+    let parsed: Vec<Value> = raw_requests
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect();
+    let first = &parsed[0];
+    let first_key = first["prompt_cache_key"].as_str().unwrap();
+    assert_eq!(first_key.len(), 64);
+    let first_tools = serde_json::to_vec(&first["tools"]).unwrap();
+
+    for idx in 1..parsed.len() {
+        // Request bytes must strictly grow after every tool round (never shrink on edit!).
+        assert!(
+            raw_requests[idx].len() > raw_requests[idx - 1].len(),
+            "requestBytes shrank or stalled at round {}: {} -> {}",
+            idx + 1,
+            raw_requests[idx - 1].len(),
+            raw_requests[idx].len()
+        );
+        assert_eq!(parsed[idx]["prompt_cache_key"], first["prompt_cache_key"]);
+        assert_eq!(
+            serde_json::to_vec(&parsed[idx]["tools"]).unwrap(),
+            first_tools
+        );
+        // Byte-level prefix check on serialized `input` array:
+        // Prev serialized `input` is `[a,b,c]`; next must start with `[a,b,c,` byte-for-byte!
+        let prev_input = serde_json::to_vec(&parsed[idx - 1]["input"]).unwrap();
+        let next_input = serde_json::to_vec(&parsed[idx]["input"]).unwrap();
+        assert_eq!(prev_input.last(), Some(&b']'));
+        let mut expected_prefix = prev_input[..prev_input.len() - 1].to_vec();
+        expected_prefix.push(b',');
+        assert!(
+            next_input.starts_with(&expected_prefix),
+            "round {} input JSON prefix diverged from round {}!\nprev: {}\nnext: {}",
+            idx + 1,
+            idx,
+            String::from_utf8_lossy(&prev_input),
+            String::from_utf8_lossy(&next_input),
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn multi_turn_read_edit_loop_keeps_byte_exact_append_only_prefix() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 2000, "input_tokens_details": {"cached_tokens": 1800}, "output_tokens": 40},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // 1. Test explicit --allow-read / --allow-edit mode across 5 turns:
+    //    read -> propose_edits -> read -> propose_edits -> done
+    let replies = vec![
+        call("r1", "read", json!({"path": "lib.rs"})),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 1 }", "new_str": "fn step() -> i32 { 2 }"}]}),
+        ),
+        call("r2", "read", json!({"path": "lib.rs"})),
+        call(
+            "e2",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 2 }", "new_str": "fn step() -> i32 { 3 }"}]}),
+        ),
+        COMPLETE.to_owned(),
+    ];
+    let (addr1, server1) = spawn_raw_mock_responses(replies);
+    let root1 = tempfile::tempdir().unwrap();
+    let home1 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root1.path().join("lib.rs"),
+        "pub fn header() {}\npub fn step() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let provider1: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr1}")
+    }))
+    .unwrap();
+    let paths = vec!["lib.rs".to_owned()];
+    let mut policy1 = Policy::capture(Mode::Agent, root1.path(), &paths).unwrap();
+    policy1.enable_edit_proposals(&paths).unwrap();
+    let h1 = home1.path().to_path_buf();
+    policy1.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h1)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h1, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+    let msgs = vec![json!({"role":"user","content":"update lib.rs twice"})];
+    let turn1 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy1,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "minimal system prompt",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    runtime::run(&provider1, turn1, |_| Ok(())).await.unwrap();
+    let raw1 = server1.join().unwrap();
+    assert_eq!(raw1.len(), 5);
+    assert_strict_append_only_prefix(&raw1);
+    assert_eq!(
+        std::fs::read_to_string(root1.path().join("lib.rs")).unwrap(),
+        "pub fn header() {}\npub fn step() -> i32 { 3 }\n"
+    );
+
+    // 2. Test project_edits mode across 5 turns:
+    //    read_file -> propose_edits -> read_file -> propose_edits -> done
+    let replies2 = vec![
+        call("r1", "read_file", json!({"path": "lib.rs"})),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 1 }", "new_str": "fn step() -> i32 { 2 }"}]}),
+        ),
+        call("r2", "read_file", json!({"path": "lib.rs"})),
+        call(
+            "e2",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 2 }", "new_str": "fn step() -> i32 { 3 }"}]}),
+        ),
+        COMPLETE.to_owned(),
+    ];
+    let (addr2, server2) = spawn_raw_mock_responses(replies2);
+    let root2 = tempfile::tempdir().unwrap();
+    let home2 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root2.path().join("lib.rs"),
+        "pub fn header() {}\npub fn step() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let provider2: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr2}")
+    }))
+    .unwrap();
+    let mut policy2 = Policy::capture(Mode::Agent, root2.path(), &[]).unwrap();
+    policy2.configure_retrieval(true, true, home2.path()).unwrap();
+    policy2.enable_project_files().unwrap();
+    let h2 = home2.path().to_path_buf();
+    policy2.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h2)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h2, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy2,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "minimal system prompt",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    runtime::run(&provider2, turn2, |_| Ok(())).await.unwrap();
+    let raw2 = server2.join().unwrap();
+    assert_eq!(raw2.len(), 5);
+    assert_strict_append_only_prefix(&raw2);
+    // Distinct sessions must not collide on the same prompt_cache_key bucket.
+    let key1 = serde_json::from_slice::<Value>(&raw1[0]).unwrap()["prompt_cache_key"].clone();
+    let key2 = serde_json::from_slice::<Value>(&raw2[0]).unwrap()["prompt_cache_key"].clone();
+    assert_ne!(key1, key2);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn edit_failure_diagnostics_convergence_and_post_edit_syntax_hook() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // Round 1: whitespace mismatch on large payload -> returns whitespace_mismatch + closestLine + snippet + convergenceHint
+    // Round 2: ambiguous match -> returns ambiguous_match + matchCount + matchLines + consecutive convergenceHint
+    // Round 3: valid exact edit introducing a Rust syntax error -> applied + syntaxDiagnostics in receipt!
+    // Round 4: valid fix edit -> applied + NO syntaxDiagnostics!
+    // Round 5: done!
+    let large_pad = "x".repeat(2200);
+    let replies = vec![
+        call(
+            "bad-ws",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "  pub   fn  compute(x: i32) -> i32 {", "new_str": format!("pub fn compute(x: i32) -> i32 {{ // {large_pad}")}]}),
+        ),
+        call(
+            "bad-ambig",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "    let v = 1;", "new_str": "    let v = 2;"}]}),
+        ),
+        call(
+            "broken-syntax",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "pub fn compute(x: i32) -> i32 {\n    let v = 1;\n    x + v\n}", "new_str": "pub fn compute(x: i32) -> i32 {\n    let v = ;\n    x + v\n}"}]}),
+        ),
+        call(
+            "fix-syntax",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "    let v = ;", "new_str": "    let v = 42;"}]}),
+        ),
+        COMPLETE.to_owned(),
+    ];
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("lib.rs"),
+        "pub fn helper() -> i32 {\n    let v = 1;\n    v\n}\npub fn compute(x: i32) -> i32 {\n    let v = 1;\n    x + v\n}\n",
+    )
+    .unwrap();
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let paths = vec!["lib.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role":"user","content":"update compute"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 5);
+    // Strict append-only MUST hold even across recoverable edit failures!
+    assert_strict_append_only_prefix(&raw);
+
+    let req2: Value = serde_json::from_slice(&raw[1]).unwrap();
+    let err1_text = req2["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let err1: Value = serde_json::from_str(err1_text).unwrap();
+    assert_eq!(err1["error"]["kind"], "whitespace_mismatch");
+    assert_eq!(err1["error"]["closestLine"], 5);
+    assert!(err1["error"]["snippet"].as_str().unwrap().contains("5#"));
+    assert!(
+        err1["error"]["convergenceHint"]
+            .as_str()
+            .unwrap()
+            .contains("full-file")
+    );
+
+    let req3: Value = serde_json::from_slice(&raw[2]).unwrap();
+    let err2_text = req3["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let err2: Value = serde_json::from_str(err2_text).unwrap();
+    assert_eq!(err2["error"]["kind"], "ambiguous_match");
+    assert_eq!(err2["error"]["matchCount"], 2);
+    assert_eq!(err2["error"]["matchLines"], json!([2, 6]));
+    assert!(
+        err2["error"]["convergenceHint"]
+            .as_str()
+            .unwrap()
+            .contains("consecutive")
+    );
+
+    // Round 4 sees syntaxDiagnostics from round 3's broken edit (zero shell!)
+    let req4: Value = serde_json::from_slice(&raw[3]).unwrap();
+    let res3_text = req4["input"].as_array().unwrap().last().unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let res3: Value = serde_json::from_str(res3_text).unwrap();
+    assert_eq!(res3["applied"], true);
+    assert!(
+        res3["syntaxDiagnostics"]
+            .as_array()
+            .is_some_and(|diags| !diags.is_empty() && diags[0]["path"] == "lib.rs")
+    );
+
+    // Round 5 sees clean receipt after round 4 fixed the syntax error!
+    let req5: Value = serde_json::from_slice(&raw[4]).unwrap();
+    let res4_text = req5["input"].as_array().unwrap().last().unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let res4: Value = serde_json::from_str(res4_text).unwrap();
+    assert_eq!(res4["applied"], true);
+    assert!(res4["syntaxDiagnostics"].is_null());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn watermark_batch_compaction_preserves_prefix_stability_and_working_memory() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 3000, "input_tokens_details": {"cached_tokens": 2500}, "output_tokens": 40},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // Build a 22-turn long session with ~2.4 KiB distinct read pages on a 16k-token window
+    // (~36 KiB byte budget -> 75% high watermark ≈ 27 KiB, 40% low watermark ≈ 14.4 KiB).
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut big = String::from("pub fn primary_entry() -> i32 {\n    let x = 1;\n    x\n}\n");
+    for i in 1..=260 {
+        big.push_str(&format!(
+            "pub fn helper_line_{i:03}() -> i32 {{ let pad = \"segment_{i:03}_abcdefghijklmnopqrstuvwxyz\"; {i} }}\n"
+        ));
+    }
+    std::fs::write(root.path().join("big.rs"), &big).unwrap();
+
+    let mut replies = Vec::new();
+    // Turn 1: read first slice
+    replies.push(call(
+        "r-01",
+        "read",
+        json!({"path": "big.rs", "offset": 1, "limit": 24}),
+    ));
+    // Turn 2: propose an edit to big.rs (must be preserved in working_memory after compaction!)
+    replies.push(call(
+        "e-01",
+        "propose_edits",
+        json!({"changes": [{"path": "big.rs", "old_str": "    let x = 1;", "new_str": "    let x = 99;"}]}),
+    ));
+    // Turns 3..21: 19 distinct read ranges to push past 75% high watermark and verify post-compaction stability!
+    for step in 2..=20 {
+        let offset = (step - 1) * 12 + 1;
+        replies.push(call(
+            &format!("r-{step:02}"),
+            "read",
+            json!({"path": "big.rs", "offset": offset, "limit": 24}),
+        ));
+    }
+    // Turn 22: done
+    replies.push(COMPLETE.to_owned());
+
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}"),
+        "historySummary": false
+    }))
+    .unwrap();
+    let paths = vec!["big.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({
+        "role": "user",
+        "content": "Constraint: MUST keep primary_entry signature stable and never touch helper_line_200."
+    })];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 16_000,
+        policy: &policy,
+        max_turns: 30,
+        model: "gpt-6.3-astra",
+        system: "minimal system",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 22);
+
+    let parsed: Vec<Value> = raw
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    let first_key = parsed[0]["prompt_cache_key"].clone();
+    let first_tools = serde_json::to_vec(&parsed[0]["tools"]).unwrap();
+
+    // Count exact prefix breaks across all 21 transitions (round i -> round i+1).
+    let mut prefix_breaks = Vec::new();
+    for idx in 1..parsed.len() {
+        assert_eq!(parsed[idx]["prompt_cache_key"], first_key);
+        assert_eq!(
+            serde_json::to_vec(&parsed[idx]["tools"]).unwrap(),
+            first_tools
+        );
+        let prev = serde_json::to_vec(&parsed[idx - 1]["input"]).unwrap();
+        let next = serde_json::to_vec(&parsed[idx]["input"]).unwrap();
+        let mut expected_prefix = prev[..prev.len() - 1].to_vec();
+        expected_prefix.push(b',');
+        if !next.starts_with(&expected_prefix) {
+            prefix_breaks.push(idx);
+        }
+    }
+
+    // Must trigger batch compaction at high watermark (at least 1 break, far fewer than sliding trim's 10+ breaks),
+    // with zero consecutive breaks (proving post-compaction rounds stay strictly append-only!).
+    assert!(
+        !prefix_breaks.is_empty() && prefix_breaks.len() <= 3,
+        "expected 1..=3 batch watermark compactions across 22 turns, got breaks at {:?}",
+        prefix_breaks
+    );
+    for pair in prefix_breaks.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= 3,
+            "consecutive compaction/cacheCliff detected at rounds {:?}!",
+            pair
+        );
+    }
+
+    // Verify structured working memory in the first compacted request preserves:
+    // modified_files (big.rs), user_constraints, and symbol_anchors!
+    let compacted_idx = prefix_breaks[0];
+    assert!(
+        raw[compacted_idx].len() < raw[compacted_idx - 1].len(),
+        "batch compaction must shrink active payload from high to low watermark: {} -> {}",
+        raw[compacted_idx - 1].len(),
+        raw[compacted_idx].len()
+    );
+    let compacted_str = String::from_utf8_lossy(&raw[compacted_idx]);
+    assert!(
+        compacted_str.contains("working_memory")
+            && compacted_str.contains("big.rs")
+            && compacted_str.contains("MUST keep primary_entry signature stable")
+            && compacted_str.contains("primary_entry"),
+        "compacted recap missing structured working memory fields:\n{}",
+        &compacted_str[..compacted_str.len().min(2000)]
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn loop_guard_dedups_unchanged_reads_allows_post_edit_reads_and_breaks_failing_shell_loops() {
+    use dimo_core::{runtime::ExtendedDiagnostic, tools::ProposalDecision};
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut big = String::from("pub fn marker() -> i32 { 1 }\n");
+    for i in 0..40 {
+        big.push_str(&format!("pub fn pad_{i}() -> i32 {{ {i} }}\n"));
+    }
+    std::fs::write(root.path().join("big.rs"), &big).unwrap();
+
+    // Turn 1: read big.rs -> full body (~1.5 KiB)
+    // Turn 2: read big.rs AGAIN (unchanged) -> intercepted by LoopGuard (compact dedup receipt!)
+    // Turn 3: codebase_search("marker") -> full search
+    // Turn 4: codebase_search("marker") AGAIN (unchanged) -> intercepted by LoopGuard!
+    // Turn 5: propose_edits(big.rs) -> modifies big.rs (invalidates read/search fingerprints)
+    // Turn 6: read big.rs -> NOT intercepted, returns updated body with `999`!
+    // Turn 7: run_shell("exit 1") -> fails #1
+    // Turn 8: run_shell("exit 1") -> fails #2
+    // Turn 9: run_shell("exit 1") -> intercepted by LoopGuard (failing_command_loop)!
+    // Turn 10: done
+    let replies = vec![
+        call("r1", "read", json!({"path": "big.rs"})),
+        call("r2", "read", json!({"path": "big.rs"})),
+        call("s1", "codebase_search", json!({"query": "marker"})),
+        call("s2", "codebase_search", json!({"query": "marker"})),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "big.rs", "old_str": "pub fn marker() -> i32 { 1 }", "new_str": "pub fn marker() -> i32 { 999 }"}]}),
+        ),
+        call("r3", "read", json!({"path": "big.rs"})),
+        call("sh1", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        call("sh2", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        call("sh3", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        COMPLETE.to_owned(),
+    ];
+
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let paths = vec!["big.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    policy.require_approval(|_, tx| {
+        let _ = tx.send(true);
+        Ok(())
+    });
+    let loop_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = loop_events.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::LoopGuard { kind, .. } = diag {
+            sink.lock().unwrap().push(kind.to_owned());
+        }
+    }));
+    policy.enable_shell().unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role": "user", "content": "edit big.rs and check"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 15,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 10);
+
+    // Every single turn across dedup, edits, and loop-breaker MUST remain byte-exact append-only!
+    assert_strict_append_only_prefix(&raw);
+
+    let last_output = |req_bytes: &[u8]| -> String {
+        let val: Value = serde_json::from_slice(req_bytes).unwrap();
+        val["input"].as_array().unwrap().last().unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // r2 was deduplicated with unchanged receipt pointing to r1
+    let r2_out: Value = serde_json::from_str(&last_output(&raw[2])).unwrap();
+    assert_eq!(r2_out["deduplicated"], true);
+    assert_eq!(r2_out["unchanged"], true);
+    assert_eq!(r2_out["previousCallId"], "r1");
+
+    // s2 was deduplicated by loop breaker
+    let s2_out: Value = serde_json::from_str(&last_output(&raw[4])).unwrap();
+    assert_eq!(s2_out["loopBreaker"], true);
+    assert_eq!(s2_out["deduplicated"], true);
+    assert_eq!(s2_out["previousCallId"], "s1");
+
+    // r3 AFTER propose_edits returned the fresh edited file body (not deduplicated!)
+    let r3_out = last_output(&raw[6]);
+    assert!(r3_out.contains("pub fn marker() -> i32 { 999 }"));
+
+    // sh3 (3rd consecutive identical failing shell) was intercepted by loop breaker!
+    let sh3_out: Value = serde_json::from_str(&last_output(&raw[9])).unwrap();
+    assert_eq!(sh3_out["loopBreaker"], true);
+    assert_eq!(sh3_out["intercepted"], true);
+    assert_eq!(sh3_out["consecutiveFailures"], 3);
+
+    assert_eq!(
+        *loop_events.lock().unwrap(),
+        vec!["redundant_read", "redundant_search", "failing_command_loop"]
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn ace_incremental_sync_after_edit_and_byte_deterministic_repo_map() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("lib.rs"),
+        "pub fn existing_fn(v: i32) -> i32 {\n    v + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("calc.go"),
+        "package main\nfunc ComputeGo(x int) int { return x * 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("util.py"),
+        "def compute_py(x):\n    return x + 10\n",
+    )
+    .unwrap();
+
+    // Round 1: read_file(lib.rs) + repo_map()
+    // Round 2: propose_edits(lib.rs) adding `pub fn fresh_ace_symbol(n: i32) -> i32`
+    // Round 3: repo_map() + file_outline(lib.rs) + codebase-retrieval("fresh_ace_symbol")
+    // Round 4: done
+    let batch1 = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type":"function_call","call_id":"r1","name":"read_file","arguments":json!({"path":"lib.rs"}).to_string()},
+                    {"type":"function_call","call_id":"m1","name":"repo_map","arguments":json!({}).to_string()}
+                ]
+            }
+        })
+    );
+    let edit = call(
+        "e1",
+        "propose_edits",
+        json!({"changes": [{"path": "lib.rs", "old_str": "pub fn existing_fn(v: i32) -> i32 {\n    v + 1\n}", "new_str": "pub fn existing_fn(v: i32) -> i32 {\n    v + 1\n}\npub fn fresh_ace_symbol(n: i32) -> i32 {\n    n * 3\n}"}]}),
+    );
+    let batch3 = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type":"function_call","call_id":"m2","name":"repo_map","arguments":json!({}).to_string()},
+                    {"type":"function_call","call_id":"o2","name":"file_outline","arguments":json!({"path":"lib.rs"}).to_string()},
+                    {"type":"function_call","call_id":"q2","name":"codebase-retrieval","arguments":json!({"information_request":"fresh_ace_symbol"}).to_string()}
+                ]
+            }
+        })
+    );
+
+    let (addr, server) = spawn_raw_mock_responses(vec![batch1, edit, batch3, COMPLETE.to_owned()]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.configure_retrieval(true, true, home.path()).unwrap();
+    policy.enable_project_files().unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role": "user", "content": "add fresh_ace_symbol to lib.rs"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 4);
+    assert_strict_append_only_prefix(&raw);
+
+    // Round 4 sees the outputs of m2 (repo_map), o2 (file_outline), and q2 (codebase-retrieval):
+    // ALL THREE must immediately reflect `fresh_ace_symbol` after propose_edits!
+    let req4: Value = serde_json::from_slice(&raw[3]).unwrap();
+    let inputs = req4["input"].as_array().unwrap();
+    let output_for = |id: &str| -> String {
+        inputs
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == id)
+            .unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let map_after = output_for("m2");
+    assert!(
+        map_after.contains("fresh_ace_symbol"),
+        "repo_map did not incrementally refresh after propose_edits:\n{map_after}"
+    );
+    assert!(output_for("o2").contains("fresh_ace_symbol"));
+    assert!(output_for("q2").contains("fresh_ace_symbol"));
+
+    // Byte-for-byte determinism check: a brand-new Policy/ACE index on the exact same files
+    // must produce the EXACT same serialized repo_map JSON!
+    let home2 = tempfile::tempdir().unwrap();
+    let mut policy2 = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy2.configure_retrieval(true, true, home2.path()).unwrap();
+    policy2.enable_project_files().unwrap();
+    let (addr2, server2) = spawn_raw_mock_responses(vec![
+        call("m-det", "repo_map", json!({"focus": ["lib.rs"]})),
+        COMPLETE.to_owned(),
+    ]);
+    let provider2: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr2}")
+    }))
+    .unwrap();
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy2,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider2, turn2, |_| Ok(())).await.unwrap();
+    let raw2 = server2.join().unwrap();
+    let req2: Value = serde_json::from_slice(&raw2[1]).unwrap();
+    let map_fresh = req2["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["call_id"] == "m-det" && item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert_eq!(map_after, map_fresh, "repo_map must be 100% byte-deterministic across fresh index builds");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn parallel_readonly_subagents_preserve_order_isolate_cache_keys_and_deny_writes() {
+    use dimo_core::runtime::{ExtendedDiagnostic, ModelRouter, SubagentConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mod_a.rs"), "pub fn alpha_calc() -> i32 { 1 }\n").unwrap();
+    std::fs::write(root.path().join("mod_b.rs"), "pub fn beta_calc() -> i32 { 2 }\n").unwrap();
+
+    // Multi-connection concurrent mock Responses server that routes replies by request content!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let cap_clone = captured.clone();
+    let parent_turn = Arc::new(AtomicUsize::new(0));
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_srv = done_flag.clone();
+
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut workers = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done_srv.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let cap = cap_clone.clone();
+                    let pturn = parent_turn.clone();
+                    workers.push(std::thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut size = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some(len) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                size = len.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut req_bytes = vec![0u8; size];
+                        reader.read_exact(&mut req_bytes).unwrap();
+                        let req: Value = serde_json::from_slice(&req_bytes).unwrap();
+                        let req_str = req.to_string();
+                        let is_subagent = req_str.contains("read-only exploration subagent");
+
+                        let body = if !is_subagent {
+                            let n = pturn.fetch_add(1, Ordering::SeqCst);
+                            cap.lock().unwrap().push((format!("parent-{n}"), req));
+                            if n == 0 {
+                                // Parent turn 1: dispatch 3 parallel subagents in one batch!
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({
+                                        "type": "response.completed",
+                                        "response": {
+                                            "status": "completed",
+                                            "usage": {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 40},
+                                            "output": [
+                                                {"type":"function_call","call_id":"sub-a","name":"delegate_explore","arguments":json!({"task":"Inspect mod_a.rs","focus_paths":["mod_a.rs"]}).to_string()},
+                                                {"type":"function_call","call_id":"sub-b","name":"delegate_explore","arguments":json!({"task":"Inspect mod_b.rs","focus_paths":["mod_b.rs"]}).to_string()},
+                                                {"type":"function_call","call_id":"sub-bad","name":"delegate_explore","arguments":json!({"task":"Attempt illegal edit on mod_a.rs"}).to_string()}
+                                            ]
+                                        }
+                                    })
+                                )
+                            } else {
+                                COMPLETE.to_owned()
+                            }
+                        } else {
+                            // Subagent request! Add small delay for mod_a & mod_b to verify parallel execution.
+                            let label = if req_str.contains("Inspect mod_a.rs") {
+                                "sub-a"
+                            } else if req_str.contains("Inspect mod_b.rs") {
+                                "sub-b"
+                            } else {
+                                "sub-bad"
+                            };
+                            cap.lock().unwrap().push((label.to_owned(), req));
+                            if label == "sub-bad" {
+                                // Malicious/misbehaving subagent tries to call propose_edits!
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({
+                                        "type": "response.completed",
+                                        "response": {
+                                            "status": "completed",
+                                            "usage": {"input_tokens": 120, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 20},
+                                            "output": [{
+                                                "type": "function_call",
+                                                "call_id": "illegal-edit",
+                                                "name": "propose_edits",
+                                                "arguments": json!({"changes":[{"path":"mod_a.rs","old_str":"1","new_str":"999"}]}).to_string()
+                                            }]
+                                        }
+                                    })
+                                )
+                            } else {
+                                std::thread::sleep(Duration::from_millis(70));
+                                let reply_json = if label == "sub-a" {
+                                    json!({"summary":"Found alpha_calc in mod_a.rs","key_files":["mod_a.rs"],"symbols":["alpha_calc"],"open_questions":[]}).to_string()
+                                } else {
+                                    json!({"summary":"Found beta_calc in mod_b.rs","key_files":["mod_b.rs"],"symbols":["beta_calc"],"open_questions":[]}).to_string()
+                                };
+                                format!(
+                                    "data: {}\n\ndata: {}\n\n",
+                                    json!({"type":"response.output_text.delta","delta":reply_json}),
+                                    json!({
+                                        "type":"response.completed",
+                                        "response":{
+                                            "status":"completed",
+                                            "usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":0},"output_tokens":30},
+                                            "output":[{"type":"message","content":[{"type":"output_text","text":reply_json}]}]
+                                        }
+                                    })
+                                )
+                            }
+                        };
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n{body}"
+                        )
+                        .unwrap();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let paths = vec!["mod_a.rs".to_owned(), "mod_b.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    policy.set_model_router(ModelRouter::new(
+        "gpt-6.3-astra",
+        None,
+        Some("gpt-sub-fast".into()),
+    ));
+    policy
+        .enable_subagents(SubagentConfig {
+            enabled: true,
+            max_parallel: 4,
+            default_max_turns: 4,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+
+    let sub_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sub_sink = sub_events.clone();
+    policy.observe_extended(Arc::new(move |diag| match diag {
+        ExtendedDiagnostic::SubagentStart { call_id, .. } => {
+            sub_sink.lock().unwrap().push(format!("start:{call_id}"));
+        }
+        ExtendedDiagnostic::SubagentEnd {
+            call_id, status, ..
+        } => {
+            sub_sink
+                .lock()
+                .unwrap()
+                .push(format!("end:{call_id}:{status}"));
+        }
+        _ => {}
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"Explore mod_a and mod_b in parallel"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 6,
+        model: "gpt-6.3-astra",
+        system: "primary system",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let started = std::time::Instant::now();
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let elapsed = started.elapsed();
+    done_flag.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    // 1. Disk must be 100% untouched (sub-bad write attempt denied!).
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("mod_a.rs")).unwrap(),
+        "pub fn alpha_calc() -> i32 { 1 }\n"
+    );
+
+    // 2. Inspect captured requests: verify routing, cache key isolation, and strict parent append-only order!
+    let log = captured.lock().unwrap();
+    let parent0 = &log.iter().find(|(k, _)| k == "parent-0").unwrap().1;
+    let parent1 = &log.iter().find(|(k, _)| k == "parent-1").unwrap().1;
+    let sub_a = &log.iter().find(|(k, _)| k == "sub-a").unwrap().1;
+    let sub_b = &log.iter().find(|(k, _)| k == "sub-b").unwrap().1;
+    let sub_bad = &log.iter().find(|(k, _)| k == "sub-bad").unwrap().1;
+
+    // Subagents routed to gpt-sub-fast and have completely isolated prompt_cache_keys!
+    assert_eq!(parent0["model"], "gpt-6.3-astra");
+    assert_eq!(sub_a["model"], "gpt-sub-fast");
+    assert_eq!(sub_b["model"], "gpt-sub-fast");
+    assert_ne!(sub_a["prompt_cache_key"], parent0["prompt_cache_key"]);
+    assert_ne!(sub_b["prompt_cache_key"], parent0["prompt_cache_key"]);
+    assert_ne!(sub_a["prompt_cache_key"], sub_b["prompt_cache_key"]);
+    // Subagents must NEVER receive edit or delegate_explore tools!
+    let sub_tools_str = sub_bad["tools"].to_string();
+    assert!(!sub_tools_str.contains("propose_edits"));
+    assert!(!sub_tools_str.contains("delegate_explore"));
+    assert!(!sub_tools_str.contains("run_shell"));
+
+    // Parent turn 0 -> turn 1 is byte-exact append-only, and outputs are strictly ordered: sub-a, sub-b, sub-bad!
+    assert_eq!(parent0["prompt_cache_key"], parent1["prompt_cache_key"]);
+    let p0_in = serde_json::to_vec(&parent0["input"]).unwrap();
+    let p1_in = serde_json::to_vec(&parent1["input"]).unwrap();
+    let mut prefix = p0_in[..p0_in.len() - 1].to_vec();
+    prefix.push(b',');
+    assert!(p1_in.starts_with(&prefix));
+
+    let outputs: Vec<&Value> = parent1["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .collect();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[0]["call_id"], "sub-a");
+    assert_eq!(outputs[1]["call_id"], "sub-b");
+    assert_eq!(outputs[2]["call_id"], "sub-bad");
+    assert!(outputs[0]["output"].as_str().unwrap().contains("alpha_calc"));
+    assert!(outputs[1]["output"].as_str().unwrap().contains("beta_calc"));
+    let bad_report: Value = serde_json::from_str(outputs[2]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_report["status"], "denied");
+
+    // Role usage accurately splits primary vs subagent!
+    let role_usage = policy.role_usage();
+    assert_eq!(role_usage.primary.input_tokens, 600); // 500 + 100
+    assert_eq!(role_usage.subagent.input_tokens, 520); // 200 + 200 + 120
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "parallel subagents took too long: {elapsed:?}"
+    );
+    let evs = sub_events.lock().unwrap();
+    assert!(evs.iter().any(|e| e == "end:sub-a:completed"));
+    assert!(evs.iter().any(|e| e == "end:sub-b:completed"));
+    assert!(evs.iter().any(|e| e == "end:sub-bad:denied"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn workflow_plan_execute_verify_loop_with_rtk_and_session_resume() {
+    use dimo_core::{
+        runtime::{TaskPhase, VerifyConfig},
+        session::{History, Store, new_id},
+        tools::ProposalDecision,
+    };
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("app.py"), "def answer():\n    return 0\n").unwrap();
+
+    // Round 1: update_plan (Plan -> Execute)
+    // Round 2: propose_edits (sets return 1 -> wrong!)
+    // Round 3: finish text -> triggers Verify (fails!) -> appends RTK error -> returns to Execute!
+    // Round 4: propose_edits (fixes return 42!)
+    // Round 5: update_plan (marks steps completed)
+    // Round 6: finish text -> triggers Verify (passes!) -> Completed!
+    let replies = vec![
+        call(
+            "p1",
+            "update_plan",
+            json!({
+                "phase": "execute",
+                "steps": [
+                    {"id": "s1", "title": "Update answer()", "status": "in_progress", "files": ["app.py"]},
+                    {"id": "s2", "title": "Verify result", "status": "pending", "files": ["app.py"]}
+                ]
+            }),
+        ),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "app.py", "old_str": "return 0", "new_str": "return 1"}]}),
+        ),
+        COMPLETE.to_owned(),
+        call(
+            "e2",
+            "propose_edits",
+            json!({"changes": [{"path": "app.py", "old_str": "return 1", "new_str": "return 42"}]}),
+        ),
+        call(
+            "p2",
+            "update_plan",
+            json!({
+                "phase": "verify",
+                "steps": [
+                    {"id": "s1", "title": "Update answer()", "status": "completed", "files": ["app.py"]},
+                    {"id": "s2", "title": "Verify result", "status": "completed", "files": ["app.py"]}
+                ]
+            }),
+        ),
+        COMPLETE.to_owned(),
+    ];
+
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let paths = vec!["app.py".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    policy.require_approval(|_, tx| {
+        let _ = tx.send(true);
+        Ok(())
+    });
+    policy.enable_shell().unwrap();
+    policy.enable_workflow(
+        None,
+        Some(VerifyConfig::new(
+            "python3 -c 'import app; assert app.answer() == 42, f\"got {app.answer()}\"'",
+            2,
+            Duration::from_secs(10),
+        )),
+    );
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role":"user","content":"Make answer() return 42"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 12,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 6);
+    assert_strict_append_only_prefix(&raw);
+
+    // Round 4 request must contain the failed Verify feedback (AssertionError: got 1)!
+    let req4_str = String::from_utf8_lossy(&raw[3]);
+    assert!(req4_str.contains("Verify attempt 1/3 failed") && req4_str.contains("got 1"));
+
+    let wf = policy.workflow_snapshot().unwrap();
+    assert_eq!(wf.phase, TaskPhase::Completed);
+    assert_eq!(wf.verify_attempts, 2);
+    assert_eq!(wf.last_verify_passed, Some(true));
+    assert_eq!(wf.modified_files, vec!["app.py"]);
+
+    // Persist and reload session checkpoint: workflow phase, plan, and cache_session_id survive intact!
+    let store = Store::new(home.path(), root.path().to_path_buf()).unwrap();
+    let sid = new_id();
+    store
+        .save(
+            &sid,
+            &History {
+                id: String::new(),
+                cache_session_id: sid.clone(),
+                workflow: Some(serde_json::to_value(&wf).unwrap()),
+                messages: final_msgs,
+            },
+        )
+        .unwrap();
+    let loaded = store.load(&sid).unwrap();
+    assert_eq!(loaded.cache_session_id, sid);
+    let restored: dimo_core::runtime::WorkflowSnapshot =
+        serde_json::from_value(loaded.workflow.unwrap()).unwrap();
+    assert_eq!(restored, wf);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn dual_model_router_budget_guardrail_and_multi_file_ace_batch_refresh() {
+    use dimo_core::{
+        runtime::{BudgetGuardrails, ExtendedDiagnostic, ModelRouter, SubagentConfig, TaskPhase},
+        tools::ProposalDecision,
+    };
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 600, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 100},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // Part A: Multi-file (3 files) atomic propose_edits refreshes ACE in one batch for all 3 new symbols!
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("f1.rs"), "pub fn old1() {}\n").unwrap();
+    std::fs::write(root.path().join("f2.rs"), "pub fn old2() {}\n").unwrap();
+    std::fs::write(root.path().join("f3.rs"), "pub fn old3() {}\n").unwrap();
+
+    let read3 = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type":"function_call","call_id":"r1","name":"read_file","arguments":json!({"path":"f1.rs"}).to_string()},
+                    {"type":"function_call","call_id":"r2","name":"read_file","arguments":json!({"path":"f2.rs"}).to_string()},
+                    {"type":"function_call","call_id":"r3","name":"read_file","arguments":json!({"path":"f3.rs"}).to_string()}
+                ]
+            }
+        })
+    );
+    let edit3 = call(
+        "e-all",
+        "propose_edits",
+        json!({
+            "changes": [
+                {"path": "f1.rs", "old_str": "old1", "new_str": "ace_sym_one"},
+                {"path": "f2.rs", "old_str": "old2", "new_str": "ace_sym_two"},
+                {"path": "f3.rs", "old_str": "old3", "new_str": "ace_sym_three"}
+            ]
+        }),
+    );
+    let map_call = call("m-all", "repo_map", json!({}));
+    let (addr, server) = spawn_raw_mock_responses(vec![read3, edit3, map_call, COMPLETE.to_owned()]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.configure_retrieval(true, true, home.path()).unwrap();
+    policy.enable_project_files().unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+    let msgs = vec![json!({"role":"user","content":"rename all 3"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    let req4: Value = serde_json::from_slice(&raw[3]).unwrap();
+    let map_out = req4["input"].as_array().unwrap().last().unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert!(
+        map_out.contains("ace_sym_one")
+            && map_out.contains("ace_sym_two")
+            && map_out.contains("ace_sym_three"),
+        "single-shot ACE refresh missed new symbols:\n{map_out}"
+    );
+
+    // Part B: BudgetGuardrails gracefully stops on max_total_tokens and max_subagent_calls!
+    let (addr_b, server_b) = spawn_raw_mock_responses(vec![call(
+        "s-over",
+        "delegate_explore",
+        json!({"task": "check f1"}),
+    )]);
+    let provider_b: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr_b}")
+    }))
+    .unwrap();
+    let mut policy_b = Policy::capture(Mode::Agent, root.path(), &["f1.rs".into()]).unwrap();
+    policy_b.set_model_router(ModelRouter::new("gpt-6.3-astra", None, None));
+    policy_b
+        .enable_subagents(SubagentConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    policy_b.enable_workflow(None, None);
+    policy_b.set_budget_guardrails(BudgetGuardrails {
+        max_subagent_calls: Some(0),
+        ..Default::default()
+    });
+    let exceeded_kind = Arc::new(Mutex::new(None::<String>));
+    let ex_sink = exceeded_kind.clone();
+    policy_b.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::BudgetExceeded(ex) = diag {
+            *ex_sink.lock().unwrap() = Some(ex.kind.to_owned());
+        }
+    }));
+    let turn_b = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy_b,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let res_msgs = runtime::run(&provider_b, turn_b, |_| Ok(())).await.unwrap();
+    let _ = server_b.join().unwrap();
+    assert_eq!(
+        exceeded_kind.lock().unwrap().as_deref(),
+        Some("max_subagent_calls")
+    );
+    assert_eq!(policy_b.workflow_snapshot().unwrap().phase, TaskPhase::Blocked);
+    assert!(
+        res_msgs
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("max_subagent_calls")
+    );
+}
+
+fn spawn_round4_server(
+    replies: Vec<(u16, &'static str, String)>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        listener.set_nonblocking(true).unwrap();
+        for (status, content_type, body) in replies {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing request");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = len.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0u8; size];
+            reader.read_exact(&mut buf).unwrap();
+            requests.push(serde_json::from_slice(&buf).unwrap());
+            write!(
+                stream,
+                "HTTP/1.1 {status} OK\r\nConnection: close\r\nContent-Type: {content_type}\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (address, handle)
+}
+
+const ROUND4_MOCK_MCP_PY: &str = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1.0"}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        tools = [
+            {"name":"write_note","description":"Write note","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
+            {"name":"ping","description":"Ping server","inputSchema":{"type":"object","properties":{"v":{"type":"string"}},"required":["v"]}}
+        ]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools":tools}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        p = req.get("params", {})
+        name = p.get("name")
+        args = p.get("arguments", {})
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":f"{name}:{json.dumps(args, sort_keys=True)}"}]}}) + "\n")
+        sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn mcp_stdio_multi_turn_calls_keep_append_only_prefix_and_enforce_readonly_gate() {
+    use dimo_core::{
+        mcp::{McpRegistry, McpServerConfig},
+        runtime::ExtendedDiagnostic,
+    };
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("mock_mcp.py");
+    std::fs::write(&script, ROUND4_MOCK_MCP_PY).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "ro".into(),
+        McpServerConfig {
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            read_only: true,
+            allowed_tools: vec!["ping".into()],
+            timeout_ms: Some(5000),
+            ..Default::default()
+        },
+    );
+    servers.insert(
+        "rw".into(),
+        McpServerConfig {
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            read_only: false,
+            allowed_tools: vec!["write_note".into()],
+            timeout_ms: Some(5000),
+            ..Default::default()
+        },
+    );
+    let registry = Arc::new(McpRegistry::connect(&servers, root.path()));
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+    let done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"mcp done"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"mcp done"}]}]}})
+    );
+
+    let (addr, server) = spawn_round4_server(vec![
+        (200, "text/event-stream", call("m1", "mcp__ro__ping", json!({"v": "one"}))),
+        (200, "text/event-stream", call("m2", "mcp__rw__write_note", json!({"text": "saved"}))),
+        (200, "text/event-stream", done),
+    ]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.enable_mcp(registry.clone());
+    let mcp_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = mcp_events.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::McpCall { server, tool, is_error, .. } = diag {
+            sink.lock().unwrap().push(format!("{server}:{tool}:{is_error}"));
+        }
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"call mcp tools"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 6,
+        model: "gpt-6.3-astra",
+        system: "mcp test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(out.last().unwrap()["content"], "mcp done");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        *mcp_events.lock().unwrap(),
+        vec!["ro:ping:false", "rw:write_note:false"]
+    );
+
+    // Byte-exact append-only prefix + deterministic tool schema across all 3 turns!
+    let key0 = requests[0]["prompt_cache_key"].clone();
+    let tools0 = serde_json::to_vec(&requests[0]["tools"]).unwrap();
+    for i in 1..requests.len() {
+        assert_eq!(requests[i]["prompt_cache_key"], key0);
+        assert_eq!(serde_json::to_vec(&requests[i]["tools"]).unwrap(), tools0);
+        let prev = serde_json::to_vec(&requests[i - 1]["input"]).unwrap();
+        let next = serde_json::to_vec(&requests[i]["input"]).unwrap();
+        let mut prefix = prev[..prev.len() - 1].to_vec();
+        prefix.push(b',');
+        assert!(next.starts_with(&prefix), "MCP turn {i} broke append-only prefix");
+    }
+
+    // Ask (read-only) mode must hide and fail-closed reject non-readOnly MCP tool!
+    let (addr_ro, server_ro) = spawn_round4_server(vec![(
+        200,
+        "text/event-stream",
+        call("bad", "mcp__rw__write_note", json!({"text": "forbidden"})),
+    )]);
+    let provider_ro: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr_ro}")
+    }))
+    .unwrap();
+    let mut ro_policy = Policy::capture(Mode::Ask, root.path(), &[]).unwrap();
+    ro_policy.enable_mcp(registry);
+    let ro_turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &ro_policy,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "mcp ro test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    assert!(runtime::run(&provider_ro, ro_turn, |_| Ok(())).await.is_err());
+    let ro_reqs = server_ro.join().unwrap();
+    let ro_tools = ro_reqs[0]["tools"].to_string();
+    assert!(ro_tools.contains("mcp__ro__ping"));
+    assert!(!ro_tools.contains("mcp__rw__write_note"));
+}
+
+#[tokio::test]
+async fn memory_and_skills_progressive_disclosure_keep_byte_exact_append_only_prefix() {
+    use dimo_core::{memory_store::MemoryStore, skills::SkillRegistry};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+
+    // User skill vs Project overriding skill
+    std::fs::create_dir_all(home.path().join("skills/rust-perf")).unwrap();
+    std::fs::write(
+        home.path().join("skills/rust-perf/SKILL.md"),
+        "---\nname: rust-perf\ndescription: User perf\n---\nUSER_SECRET_BODY_DO_NOT_LOAD",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.path().join(".dimo/skills/rust-perf")).unwrap();
+    std::fs::write(
+        root.path().join(".dimo/skills/rust-perf/SKILL.md"),
+        "---\nname: rust-perf\ndescription: Project perf\n---\nPROJECT_PERF_FULL_GUIDE",
+    )
+    .unwrap();
+
+    let skills = Arc::new(SkillRegistry::discover(root.path(), home.path()));
+    let catalog = skills.catalog_index();
+    assert!(catalog.contains("rust-perf: Project perf"));
+    assert!(!catalog.contains("PROJECT_PERF_FULL_GUIDE"));
+
+    let mem = Arc::new(MemoryStore::open(root.path(), home.path(), false).unwrap());
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+    let done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"all set"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"all set"}]}]}})
+    );
+
+    let (addr, server) = spawn_round4_server(vec![
+        (200, "text/event-stream", call("s1", "load_skill", json!({"name": "rust-perf"}))),
+        (200, "text/event-stream", call("m1", "memory_save", json!({"content": "Leaked sk-proj-1234567890abcdef"}))),
+        (200, "text/event-stream", call("m2", "memory_save", json!({"content": "Always use BTreeMap", "tags": ["cache"]}))),
+        (200, "text/event-stream", done),
+    ]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.enable_skills(skills);
+    policy.enable_memory_store(mem.clone());
+
+    let system = format!("Base system\n{catalog}");
+    let msgs = vec![json!({"role":"user","content":"load skill and save memory"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 6,
+        model: "gpt-6.3-astra",
+        system: &system,
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(out.last().unwrap()["content"], "all set");
+    assert_eq!(requests.len(), 4);
+
+    // Progressive disclosure: turn 0 does NOT contain the full skill body, turn 1 tool output DOES!
+    assert!(!requests[0].to_string().contains("PROJECT_PERF_FULL_GUIDE"));
+    assert!(requests[1].to_string().contains("PROJECT_PERF_FULL_GUIDE"));
+    assert!(!requests[1].to_string().contains("USER_SECRET_BODY_DO_NOT_LOAD"));
+    // Secret rejected, legitimate fact persisted!
+    assert!(requests[2].to_string().contains("secret_detected"));
+    let stored = mem.list().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].content, "Always use BTreeMap");
+
+    // 100% byte-exact append-only prefix across all 4 turns!
+    for i in 1..requests.len() {
+        assert_eq!(requests[i]["prompt_cache_key"], requests[0]["prompt_cache_key"]);
+        let prev = serde_json::to_vec(&requests[i - 1]["input"]).unwrap();
+        let next = serde_json::to_vec(&requests[i]["input"]).unwrap();
+        let mut prefix = prev[..prev.len() - 1].to_vec();
+        prefix.push(b',');
+        assert!(next.starts_with(&prefix), "turn {i} broke append-only prefix");
+    }
+}
+
+#[tokio::test]
+async fn git_tools_readonly_subagent_allows_read_and_denies_commit() {
+    use dimo_core::runtime::SubagentConfig;
+    use std::{
+        process::Command,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Dimo"]);
+    run_git(&["config", "user.email", "dimo@local"]);
+    std::fs::write(root.path().join("app.rs"), "fn main() {}\n").unwrap();
+    run_git(&["add", "app.rs"]);
+    run_git(&["commit", "-m", "init"]);
+    std::fs::write(root.path().join("app.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+
+    // Parent delegates 2 subagents: one reads git_status, one attempts git_commit (must be denied).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let done_srv = done_flag.clone();
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !done_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    workers.push(std::thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf).unwrap();
+                        let req: Value = serde_json::from_slice(&buf).unwrap();
+                        let input = req["input"].as_array().unwrap();
+                        let req_str = req.to_string();
+                        let is_parent = req["tools"].to_string().contains("delegate_explore");
+                        let body = if is_parent {
+                            if input.iter().any(|x| x["type"] == "function_call_output") {
+                                format!(
+                                    "data: {}\n\ndata: {}\n\n",
+                                    json!({"type":"response.output_text.delta","delta":"git check done"}),
+                                    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"git check done"}]}]}})
+                                )
+                            } else {
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({
+                                        "type":"response.completed",
+                                        "response":{
+                                            "status":"completed",
+                                            "output":[
+                                                {"type":"function_call","call_id":"g-ro","name":"delegate_explore","arguments":json!({"task":"READ_GIT_STATUS"}).to_string()},
+                                                {"type":"function_call","call_id":"g-rw","name":"delegate_explore","arguments":json!({"task":"TRY_GIT_COMMIT"}).to_string()}
+                                            ]
+                                        }
+                                    })
+                                )
+                            }
+                        } else if req_str.contains("TRY_GIT_COMMIT") {
+                            format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "type":"response.completed",
+                                    "response":{
+                                        "status":"completed",
+                                        "output":[{"type":"function_call","call_id":"bad-commit","name":"git_commit","arguments":json!({"paths":["app.rs"],"message":"hack"}).to_string()}]
+                                    }
+                                })
+                            )
+                        } else if input.iter().any(|x| x["type"] == "function_call_output") {
+                            let summary = json!({"summary":"Branch main has modified app.rs","key_files":["app.rs"],"symbols":[],"open_questions":[]}).to_string();
+                            format!(
+                                "data: {}\n\ndata: {}\n\n",
+                                json!({"type":"response.output_text.delta","delta":summary}),
+                                json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":summary}]}]}})
+                            )
+                        } else {
+                            format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "type":"response.completed",
+                                    "response":{
+                                        "status":"completed",
+                                        "output":[{"type":"function_call","call_id":"st1","name":"git_status","arguments":"{}"}]
+                                    }
+                                })
+                            )
+                        };
+                        write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n{body}").unwrap();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &["app.rs".into()]).unwrap();
+    policy.enable_git_tools(true);
+    policy
+        .enable_subagents(SubagentConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let msgs = vec![json!({"role":"user","content":"inspect git"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 6,
+        model: "gpt-6.3-astra",
+        system: "git subagent test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    done_flag.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    assert_eq!(out.last().unwrap()["content"], "git check done");
+    let tool_outputs: Vec<&Value> = out.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_outputs.len(), 2);
+    let ro_report: Value = serde_json::from_str(tool_outputs[0]["content"].as_str().unwrap()).unwrap();
+    let rw_report: Value = serde_json::from_str(tool_outputs[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(ro_report["status"], "completed");
+    assert!(ro_report["summary"].as_str().unwrap().contains("app.rs"));
+    assert_eq!(rw_report["status"], "denied");
+}
+
+#[test]
+fn multimodal_image_serialization_across_all_four_protocols_and_append_only() {
+    use dimo_core::attachments::{load_image, user_message_with_images};
+
+    let dir = tempfile::tempdir().unwrap();
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R',
+    ];
+    let img_path = dir.path().join("ui.png");
+    std::fs::write(&img_path, png_bytes).unwrap();
+    let att = load_image(&img_path).unwrap();
+    let data_uri = att.data_uri();
+    let base64 = att.base64.clone();
+
+    let policy = Policy::capture(Mode::Ask, dir.path(), &[]).unwrap();
+    let msgs_turn1 = vec![user_message_with_images("Describe this UI", &[att])];
+    let mut msgs_turn2 = msgs_turn1.clone();
+    msgs_turn2.push(json!({"role": "assistant", "content": "It is a button."}));
+    msgs_turn2.push(json!({"role": "user", "content": "What color?"}));
+
+    for (proto, model, key) in [
+        ("openai_responses", "gpt-6.3-astra", "input"),
+        ("openai_compatible", "gpt-4o", "messages"),
+        ("anthropic", "claude-sonnet-4-5", "messages"),
+        ("gemini_ai_studio", "gemini-2.5-pro", "contents"),
+    ] {
+        let provider: Provider = serde_json::from_value(json!({
+            "id": proto,
+            "type": proto,
+            "apiKey": "k",
+            "baseUrl": "https://example.invalid/v1"
+        }))
+        .unwrap();
+        let t1 = Turn {
+            budget: Default::default(),
+            context_window: 128_000,
+            policy: &policy,
+            max_turns: 4,
+            model,
+            system: "sys",
+            thinking: "off",
+            messages: &msgs_turn1,
+            timeout: Duration::from_secs(5),
+        };
+        let p1 = provider.build_request_payload(&t1).unwrap();
+        let p1_again = provider.build_request_payload(&t1).unwrap();
+        assert_eq!(p1, p1_again, "protocol {proto} serialization is not byte-deterministic");
+        let v1: Value = serde_json::from_slice(&p1).unwrap();
+        match proto {
+            "openai_responses" => {
+                let user = v1["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["role"] == "user")
+                    .unwrap();
+                assert_eq!(user["content"][0]["type"], "input_text");
+                assert_eq!(user["content"][1]["type"], "input_image");
+                assert_eq!(user["content"][1]["image_url"], data_uri);
+            }
+            "openai_compatible" => {
+                let user = &v1["messages"][1];
+                assert_eq!(user["content"][0]["type"], "text");
+                assert_eq!(user["content"][1]["type"], "image_url");
+                assert_eq!(user["content"][1]["image_url"]["url"], data_uri);
+            }
+            "anthropic" => {
+                let user = &v1["messages"][0];
+                assert_eq!(user["content"][0]["type"], "image");
+                assert_eq!(user["content"][0]["source"]["type"], "base64");
+                assert_eq!(user["content"][0]["source"]["media_type"], "image/png");
+                assert_eq!(user["content"][0]["source"]["data"], base64);
+                assert_eq!(user["content"][1]["type"], "text");
+            }
+            "gemini_ai_studio" => {
+                let user = &v1["contents"][0];
+                assert_eq!(user["parts"][0]["inlineData"]["mimeType"], "image/png");
+                assert_eq!(user["parts"][0]["inlineData"]["data"], base64);
+                assert_eq!(user["parts"][1]["text"], "Describe this UI");
+            }
+            _ => unreachable!(),
+        }
+
+        // Verify append-only prefix stability across turns for OpenAI Responses, Chat, and Gemini!
+        if proto != "anthropic" {
+            let t2 = Turn {
+                budget: Default::default(),
+                context_window: 128_000,
+                policy: &policy,
+                max_turns: 4,
+                model,
+                system: "sys",
+                thinking: "off",
+                messages: &msgs_turn2,
+                timeout: Duration::from_secs(5),
+            };
+            let p2 = provider.build_request_payload(&t2).unwrap();
+            let v2: Value = serde_json::from_slice(&p2).unwrap();
+            let arr1 = serde_json::to_vec(&v1[key]).unwrap();
+            let arr2 = serde_json::to_vec(&v2[key]).unwrap();
+            let mut prefix = arr1[..arr1.len() - 1].to_vec();
+            prefix.push(b',');
+            assert!(
+                arr2.starts_with(&prefix),
+                "protocol {proto} broke append-only prefix with image attachment"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage1_ast_skeleton_masking_golden_zone_soft_cap_and_lossless_read_observation() {
+    use dimo_core::runtime::{ExtendedDiagnostic, ObservationStore};
+
+    let root = tempfile::tempdir().unwrap();
+    // Create 3 sizeable Rust files (>10 KiB each) so reading them crosses our 6k-token (24 KiB) soft cap
+    // even inside a 200k context window!
+    for name in ["mod_one.rs", "mod_two.rs", "mod_three.rs"] {
+        let mut src = format!("pub struct {}State {{ pub value: usize }}\n", name.trim_end_matches(".rs"));
+        src.push_str(&format!(
+            "pub fn run_{}(x: usize) -> usize {{\n",
+            name.trim_end_matches(".rs")
+        ));
+        for i in 0..240 {
+            src.push_str(&format!("    let step_{i} = x + {i}; // padding line for golden zone test\n"));
+        }
+        src.push_str("    x + 1\n}\n");
+        std::fs::write(root.path().join(name), src).unwrap();
+    }
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 30},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+    let done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"stage1 verified"}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1500,"input_tokens_details":{"cached_tokens":1000},"output_tokens":20},"output":[{"type":"message","content":[{"type":"output_text","text":"stage1 verified"}]}]}})
+    );
+
+    let (addr, server) = spawn_round4_server(vec![
+        (200, "text/event-stream", call("r1", "read", json!({"path": "mod_one.rs", "limit": 260}))),
+        (200, "text/event-stream", call("r2", "read", json!({"path": "mod_two.rs", "limit": 260}))),
+        (200, "text/event-stream", call("r3", "read", json!({"path": "mod_three.rs", "limit": 260}))),
+        // By turn 4, total history exceeds 24 KiB soft cap -> Stage 1 zero-LLM AST skeleton masking triggers!
+        (200, "text/event-stream", done),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let files = vec!["mod_one.rs".into(), "mod_two.rs".into(), "mod_three.rs".into()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &files).unwrap();
+    let obs_store = Arc::new(ObservationStore::new_memory());
+    policy.enable_observation_store(obs_store.clone());
+    policy.set_context_soft_cap(Some(6_000)); // 24 KiB soft cap inside a 200k window!
+    policy.set_freeze_tools(true);
+
+    let stage1_events = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+    let drift_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s1_sink = stage1_events.clone();
+    let dr_sink = drift_events.clone();
+    policy.observe_extended(Arc::new(move |diag| match diag {
+        ExtendedDiagnostic::Stage1Compacted {
+            masked_count,
+            bytes_saved,
+            ..
+        } => s1_sink.lock().unwrap().push((masked_count, bytes_saved)),
+        ExtendedDiagnostic::PrefixDrift(d) => {
+            dr_sink.lock().unwrap().push(format!("{}:{:?}", d.segment, d.message_index));
+        }
+        _ => {}
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"Inspect all three modules"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 200_000, // Huge window, proving soft cap triggers BEFORE 75% of 200k!
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "golden zone test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(out.last().unwrap()["content"], "stage1 verified");
+    // Exactly 4 main requests — ZERO extra LLM summarizer calls!
+    assert_eq!(requests.len(), 4);
+    assert!(
+        drift_events.lock().unwrap().is_empty(),
+        "PrefixDiffGuard had false positives: {:?}",
+        drift_events.lock().unwrap()
+    );
+    let s1 = stage1_events.lock().unwrap();
+    assert!(!s1.is_empty(), "expected Stage 1 zero-LLM AST masking to trigger on soft cap");
+    assert!(s1[0].0 >= 1 && s1[0].1 > 5_000);
+
+    // Inspect turn 4 request: older read output was replaced with AST skeleton + obs_<hash>!
+    let last_req_str = requests[3].to_string();
+    assert!(last_req_str.contains("ast_skeleton"));
+    assert!(last_req_str.contains("run_mod_one"));
+    assert!(last_req_str.contains("obs_"));
+
+    // Verify 100% lossless readback via ObservationStore!
+    let pointers = obs_store.pointers(10);
+    assert!(!pointers.is_empty());
+    let slice = obs_store.read_slice(&pointers[0].id, 1, 5).unwrap();
+    assert!(slice["text"].as_str().unwrap().contains("State"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn causal_failure_spans_constraint_ledger_ground_truth_and_frozen_tools_across_phases() {
+    use dimo_core::{
+        runtime::{ExtendedDiagnostic, HandoffCapsule, TaskPhase},
+        tools::ProposalDecision,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("calc.rs");
+    std::fs::write(&file, "pub fn calc() -> i32 {\n    1\n}\n").unwrap();
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+    let done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"fixed and verified"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"fixed and verified"}]}]}})
+    );
+
+    let (addr, server) = spawn_round4_server(vec![
+        // Turn 1: Plan phase sets constraint c1
+        (
+            200,
+            "text/event-stream",
+            call(
+                "p1",
+                "update_plan",
+                json!({
+                    "phase": "plan",
+                    "steps": [{"id": "s1", "title": "Update calc", "status": "in_progress", "files": ["calc.rs"]}],
+                    "constraints": [{"id": "c1", "text": "Return 2"}]
+                }),
+            ),
+        ),
+        // Turn 2: Execute phase supersedes c1 with c2
+        (
+            200,
+            "text/event-stream",
+            call(
+                "p2",
+                "update_plan",
+                json!({
+                    "phase": "execute",
+                    "steps": [{"id": "s1", "title": "Update calc", "status": "in_progress", "files": ["calc.rs"]}],
+                    "constraints": [{"id": "c2", "text": "Return 42", "supersedes": "c1", "reason": "User updated spec"}]
+                }),
+            ),
+        ),
+        // Turn 3: Broken syntax edit records causal FailureSpan
+        (
+            200,
+            "text/event-stream",
+            call(
+                "e1",
+                "propose_edits",
+                json!({"changes": [{"path": "calc.rs", "old_str": "    1", "new_str": "    42 +"}]}),
+            ),
+        ),
+        // Turn 4: Clean edit resolves causal FailureSpan into PitfallLesson
+        (
+            200,
+            "text/event-stream",
+            call(
+                "e2",
+                "propose_edits",
+                json!({"changes": [{"path": "calc.rs", "old_str": "    42 +", "new_str": "    42"}]}),
+            ),
+        ),
+        // Turn 5: Verify phase + complete
+        (200, "text/event-stream", done),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &["calc.rs".into()]).unwrap();
+    policy.enable_edit_proposals(&["calc.rs".into()]).unwrap();
+    policy.enable_workflow(None, None);
+    policy.set_freeze_tools(true);
+    let home_dir = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&home_dir)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&home_dir, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let drifts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drift_sink = drifts.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::PrefixDrift(d) = diag {
+            drift_sink.lock().unwrap().push(format!("{}:{}", d.step, d.segment));
+        }
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"Update calc.rs"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "frozen tools test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let out = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(drifts.lock().unwrap().is_empty(), "unexpected prefix drift: {:?}", drifts.lock().unwrap());
+
+    // Tool declarations stayed 100% frozen across Plan -> Execute -> edit -> Completed!
+    let tools0 = serde_json::to_vec(&requests[0]["tools"]).unwrap();
+    for req in &requests[1..] {
+        assert_eq!(serde_json::to_vec(&req["tools"]).unwrap(), tools0);
+    }
+
+    // Constraint ledger cleanly shows only c2 Active (c1 Superseded)!
+    let ledger = policy.constraint_ledger();
+    assert_eq!(ledger.active().len(), 1);
+    assert_eq!(ledger.active()[0].id, "c2");
+    assert_eq!(ledger.superseded_count(), 1);
+
+    // FailureTracker resolved the syntax failure into a 1-line PitfallLesson!
+    let tracker = policy.failure_tracker();
+    assert!(tracker.unresolved_failures().is_empty());
+    assert_eq!(tracker.pitfall_lessons().len(), 1);
+
+    // HandoffCapsule captures ground truth, active constraint c2, pitfall lesson, and AST anchor!
+    let capsule = HandoffCapsule::build(&policy, &out, Some("Milestone ready"));
+    assert_eq!(capsule.phase, TaskPhase::Completed);
+    assert_eq!(capsule.active_constraints.len(), 1);
+    assert_eq!(capsule.active_constraints[0].id, "c2");
+    assert_eq!(capsule.pitfall_lessons.len(), 1);
+    assert!(capsule.symbol_anchors.iter().any(|s| s.contains("pub fn calc")));
+}
+
+#[tokio::test]
+async fn openai_cache_retention_http_400_sticky_downgrade_and_deepseek_cache_telemetry() {
+    use dimo_core::runtime::{Event, ExtendedDiagnostic, Usage};
+
+    // Part A: OpenAI Responses `prompt_cache_retention: 24h` gets HTTP 400 -> sticky auto-downgrade!
+    let ok_done = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"ok"}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":400},"output_tokens":10},"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}})
+    );
+    let err_400 = json!({
+        "error": {
+            "code": "unsupported_parameter",
+            "message": "Unsupported parameter: 'prompt_cache_retention' is not supported with this model."
+        }
+    })
+    .to_string();
+
+    let (addr, server) = spawn_round4_server(vec![
+        (400, "application/json", err_400),
+        (200, "text/event-stream", ok_done.clone()),
+        (200, "text/event-stream", ok_done),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "openai-mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "cacheRetention": "24h",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut policy = Policy::capture(Mode::Ask, root.path(), &[]).unwrap();
+    let fallbacks = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let fb_sink = fallbacks.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::CacheRetentionFallback { model, retention } = diag {
+            fb_sink.lock().unwrap().push((model, retention));
+        }
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"hello"})];
+    let turn1 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 2,
+        model: "gpt-5.3-codex",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let out1 = runtime::run(&provider, turn1, |_| Ok(())).await.unwrap();
+    assert_eq!(out1.last().unwrap()["content"], "ok");
+
+    // Second turn on the same provider/model MUST omit prompt_cache_retention immediately (sticky)!
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 2,
+        model: "gpt-5.3-codex",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let out2 = runtime::run(&provider, turn2, |_| Ok(())).await.unwrap();
+    assert_eq!(out2.last().unwrap()["content"], "ok");
+
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0]["prompt_cache_retention"], "24h");
+    assert!(reqs[1].get("prompt_cache_retention").is_none());
+    assert!(reqs[2].get("prompt_cache_retention").is_none());
+    assert_eq!(
+        *fallbacks.lock().unwrap(),
+        vec![("gpt-5.3-codex".to_owned(), "24h".to_owned())]
+    );
+
+    // Part B: DeepSeek `prompt_cache_hit_tokens` + `prompt_cache_miss_tokens` telemetry parsing!
+    let ds_sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":"deepseek ok"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":45,"prompt_cache_hit_tokens":1600,"prompt_cache_miss_tokens":400}})
+    );
+    let (ds_addr, ds_server) = spawn_round4_server(vec![(200, "text/event-stream", ds_sse)]);
+    let ds_provider: Provider = serde_json::from_value(json!({
+        "id": "deepseek",
+        "type": "openai_compatible",
+        "apiKey": "k",
+        "baseUrl": format!("http://{ds_addr}")
+    }))
+    .unwrap();
+    let ds_turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 2,
+        model: "deepseek-chat",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let mut observed_usage = Usage::default();
+    runtime::run(&ds_provider, ds_turn, |ev| {
+        if let Event::Usage(u) = ev {
+            observed_usage = u;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let _ = ds_server.join().unwrap();
+    assert!(observed_usage.cache_reported);
+    assert_eq!(observed_usage.input_tokens, 2000);
+    assert_eq!(observed_usage.cached_tokens, 1600);
+    assert_eq!(observed_usage.cache_miss_tokens, Some(400));
+    assert_eq!(observed_usage.output_tokens, 45);
+}
+
+enum MockTransportAction {
+    HalfOpenHang,
+    ImmediateEof,
+    HttpStatus(u16, String),
+}
+
+fn spawn_raw_transport_server(
+    actions: Vec<MockTransportAction>,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Vec<Vec<u8>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut raw_requests = Vec::new();
+        let mut held_half_open = Vec::new();
+        for action in actions {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((s, _)) = listener.accept() {
+                    break s;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mock transport server timed out waiting for connection"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = len.trim().parse().unwrap();
+                }
+            }
+            let mut req = vec![0u8; size];
+            reader.read_exact(&mut req).unwrap();
+            raw_requests.push(req);
+            drop(reader);
+            match action {
+                MockTransportAction::HalfOpenHang => {
+                    // Hold socket open without writing headers while accept loop proceeds.
+                    held_half_open.push(stream);
+                }
+                MockTransportAction::ImmediateEof => {
+                    drop(stream);
+                }
+                MockTransportAction::HttpStatus(status, body) => {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} mock\r\nConnection: close\r\nx-request-id: req-transport\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        }
+        // Keep half-open sockets alive briefly so client sees true timeout, not premature EOF.
+        if !held_half_open.is_empty() {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        raw_requests
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn half_open_first_response_timeout_retries_and_succeeds() {
+    let (addr, server) = spawn_raw_transport_server(vec![
+        MockTransportAction::HalfOpenHang,
+        MockTransportAction::HttpStatus(200, COMPLETE.to_owned()),
+    ]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr}"),
+        "firstResponseMs": 80
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    let msgs = vec![json!({"role": "user", "content": "ping"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 32_000,
+        policy: &policy,
+        max_turns: 3,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let diags = Arc::new(Mutex::new(Vec::new()));
+    let diags_cb = diags.clone();
+    let started = std::time::Instant::now();
+    let result = runtime::run_observed(
+        &provider,
+        turn,
+        |_| Ok(()),
+        Some(Arc::new(move |d| diags_cb.lock().unwrap().push(d))),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(result.last().unwrap()["content"], "ok");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "half-open retry took too long: {elapsed:?}"
+    );
+    let raw_requests = server.join().unwrap();
+    assert_eq!(raw_requests.len(), 2);
+    assert_eq!(
+        raw_requests[0], raw_requests[1],
+        "retried request must be byte-identical"
+    );
+    let recorded = diags.lock().unwrap();
+    assert!(recorded.iter().any(|d| {
+        d.attempt == 1
+            && matches!(
+                d.detail,
+                Detail::Retry {
+                    reason: "firstResponseTimeout",
+                    ..
+                }
+            )
+    }));
+}
+
+#[tokio::test]
+async fn early_eof_and_http_502_retry_with_byte_exact_prefix() {
+    // Part A: Multi-turn tool call where Turn 2 suffers ImmediateEof -> HTTP 502 -> 200 OK,
+    // verifying bounded 2-retry recovery, 100% byte-identical retries, and Append-Only prefix.
+    let tool_frame = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {"input_tokens": 200, "input_tokens_details": {"cached_tokens": 0}},
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_r1",
+                    "name": "read",
+                    "arguments": "{\"path\":\"note.txt\"}"
+                }]
+            }
+        })
+    );
+    let (addr, server) = spawn_raw_transport_server(vec![
+        MockTransportAction::HttpStatus(200, tool_frame),
+        MockTransportAction::ImmediateEof,
+        MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+        MockTransportAction::HttpStatus(200, COMPLETE.to_owned()),
+    ]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note.txt"), "hello resilience\n").unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &["note.txt".to_owned()]).unwrap();
+    policy.set_cache_session_id("sess-resilience");
+    policy.set_freeze_tools(true);
+    let msgs = vec![json!({"role": "user", "content": "read note.txt"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 32_000,
+        policy: &policy,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let diags = Arc::new(Mutex::new(Vec::new()));
+    let diags_cb = diags.clone();
+    let result = runtime::run_observed(
+        &provider,
+        turn,
+        |_| Ok(()),
+        Some(Arc::new(move |d| diags_cb.lock().unwrap().push(d))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.last().unwrap()["content"], "ok");
+
+    let raw_requests = server.join().unwrap();
+    assert_eq!(raw_requests.len(), 4);
+    // Turn 2's three attempts (initial + EOF retry + 502 retry) must be 100% byte-identical.
+    assert_eq!(raw_requests[1], raw_requests[2]);
+    assert_eq!(raw_requests[2], raw_requests[3]);
+    // Turn 2 must strictly extend Turn 1's Append-Only prefix with identical tools & cache key.
+    let req1: Value = serde_json::from_slice(&raw_requests[0]).unwrap();
+    let req2: Value = serde_json::from_slice(&raw_requests[3]).unwrap();
+    assert_eq!(req1["prompt_cache_key"], req2["prompt_cache_key"]);
+    assert_eq!(req1["tools"], req2["tools"]);
+    let in1 = req1["input"].as_array().unwrap();
+    let in2 = req2["input"].as_array().unwrap();
+    assert!(in2.len() > in1.len());
+    assert_eq!(&in2[..in1.len()], in1.as_slice());
+
+    let recorded = diags.lock().unwrap();
+    let retry_reasons: Vec<&str> = recorded
+        .iter()
+        .filter_map(|d| match d.detail {
+            Detail::Retry { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retry_reasons, vec!["earlyEof", "httpStatus"]);
+}
+
+#[tokio::test]
+async fn persistent_transport_and_gateway_failures_exhaust_retries_cleanly() {
+    // 1. Persistent half-open hang exhausts default 2 retries (3 attempts) quickly.
+    {
+        let (addr, server) = spawn_raw_transport_server(vec![
+            MockTransportAction::HalfOpenHang,
+            MockTransportAction::HalfOpenHang,
+            MockTransportAction::HalfOpenHang,
+        ]);
+        let provider: Provider = serde_json::from_value(json!({
+            "id": "mock",
+            "type": "openai_responses",
+            "apiKey": "SECRET",
+            "baseUrl": format!("http://{addr}"),
+            "firstResponseMs": 60
+        }))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+        let msgs = vec![json!({"role": "user", "content": "hang"})];
+        let turn = Turn {
+            budget: Default::default(),
+            context_window: 32_000,
+            policy: &policy,
+            max_turns: 2,
+            model: "gpt-6.3-astra",
+            system: "sys",
+            thinking: "off",
+            messages: &msgs,
+            timeout: Duration::from_secs(5),
+        };
+        let diags = Arc::new(Mutex::new(Vec::new()));
+        let diags_cb = diags.clone();
+        let err = runtime::run_observed(
+            &provider,
+            turn,
+            |_| Ok(()),
+            Some(Arc::new(move |d| diags_cb.lock().unwrap().push(d))),
+        )
+        .await
+        .unwrap_err();
+        let req_err = err.downcast_ref::<RequestError>().unwrap();
+        assert_eq!(req_err.code, "firstResponseTimeout");
+        assert_eq!(req_err.attempt, 3);
+        let retries = diags
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| matches!(d.detail, Detail::Retry { .. }))
+            .count();
+        assert_eq!(retries, 2);
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    // 2. Persistent HTTP 502 exhausts default 2 retries (3 attempts) and surfaces clear status=502.
+    {
+        let (addr, server) = spawn_raw_transport_server(vec![
+            MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+            MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+            MockTransportAction::HttpStatus(502, "bad gateway".to_owned()),
+        ]);
+        let provider: Provider = serde_json::from_value(json!({
+            "id": "mock",
+            "type": "openai_responses",
+            "apiKey": "SECRET",
+            "baseUrl": format!("http://{addr}")
+        }))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+        let msgs = vec![json!({"role": "user", "content": "502"})];
+        let turn = Turn {
+            budget: Default::default(),
+            context_window: 32_000,
+            policy: &policy,
+            max_turns: 2,
+            model: "gpt-6.3-astra",
+            system: "sys",
+            thinking: "off",
+            messages: &msgs,
+            timeout: Duration::from_secs(5),
+        };
+        let err = runtime::run(&provider, turn, |_| Ok(())).await.unwrap_err();
+        let req_err = err.downcast_ref::<RequestError>().unwrap();
+        assert_eq!(req_err.status, Some(502));
+        assert_eq!(req_err.code, "httpStatus");
+        assert_eq!(req_err.attempt, 3);
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+}

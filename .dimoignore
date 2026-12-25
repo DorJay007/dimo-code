@@ -1,0 +1,2 @@
+# Keep evaluation questions and labels out of the retrieval corpus.
+/bench/context.json

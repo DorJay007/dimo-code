@@ -1,0 +1,12 @@
+[
+ ["这个项目的模型供应商是在哪里初始化的？","src/app/create-runtime.js"],
+ ["用户输入如何经过 Agent 循环并调用工具？","src/agent/loop.js"],
+ ["权限审批逻辑","src/tools/permissions.js"],
+ ["会话压缩功能","src/context/compaction.js"],
+ ["如何恢复历史会话分支？","src/agent/session.js"],
+ ["怎样并发调度只读工具？","src/tools/scheduler.js"],
+ ["where are workspace guidelines loaded","src/context/rules-skills.js"],
+ ["render incremental markdown output","src/ui/markdown.js"],
+ ["how do we parse streaming server sent events","src/providers/sse.js"],
+ ["how is project memory saved","src/tools/memory.js"]
+]
