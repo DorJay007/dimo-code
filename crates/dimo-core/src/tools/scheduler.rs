@@ -263,7 +263,8 @@ impl Policy {
             };
             self.ensure_active()?;
 
-            let mut ordered: Vec<Option<Result<(String, Option<super::engine::Revision>)>>> =
+            type ToolExecResult = Result<(String, Option<super::engine::Revision>)>;
+            let mut ordered: Vec<Option<ToolExecResult>> =
                 (0..chunk.len()).map(|_| None).collect();
             for item in other_outputs {
                 let (local_idx, res) = item?;

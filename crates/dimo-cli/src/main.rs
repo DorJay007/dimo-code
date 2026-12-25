@@ -85,7 +85,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// 原生无头非交互模式：跳过 TUI/PTY 直接执行任务（支持 --json 与 --ephemeral）
-    Exec(exec::ExecArgs),
+    Exec(Box<exec::ExecArgs>),
     /// 管理与检查纯 Rust stdio MCP 服务器（list / check）
     Mcp {
         #[arg(default_value = "list", value_parser = ["list", "check"])]
@@ -421,7 +421,7 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
         });
     }
     if let Some(Command::Exec(exec_args)) = a.command {
-        return exec::run_exec(exec_args, a.provider, &cfg, &cwd, &home, &store);
+        return exec::run_exec(*exec_args, a.provider, &cfg, &cwd, &home, &store);
     }
     if let Some(cmd) = a.command {
         if let Command::Doctor { cache: true } = cmd {

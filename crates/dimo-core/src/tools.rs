@@ -102,6 +102,8 @@ pub(crate) struct TurnProjectRevisions {
     pub expected_live: Option<String>,
 }
 
+type FrozenEngrams = Arc<std::sync::Mutex<Option<(usize, Option<Arc<str>>)>>>;
+
 #[derive(Clone)]
 pub struct Policy {
     archive: Option<Arc<archive::Archive>>,
@@ -121,7 +123,7 @@ pub struct Policy {
     project: Option<Arc<engine::Worker>>,
     project_files: bool,
     references: Option<Arc<str>>,
-    frozen_engrams: Arc<std::sync::Mutex<Option<(usize, Option<Arc<str>>)>>>,
+    frozen_engrams: FrozenEngrams,
     shell: Option<Arc<shell::Session>>,
     post_edit_checks: post_edit::PostEditCheckConfig,
     strict_precommit_syntax: bool,

@@ -310,7 +310,7 @@ impl Provider {
                         }
                         let code = provider_code(&frame).unwrap_or("httpStatus");
                         let transient_gateway =
-                            matches!(status, 502 | 503 | 504) && code != "insufficient_quota";
+                            matches!(status, 502..=504) && code != "insufficient_quota";
                         let rate_limited = status == 429
                             && code != "insufficient_quota"
                             && (response.headers().get("retry-after").is_none()
@@ -319,7 +319,7 @@ impl Provider {
                         let detail = match status {
                             401 | 403 => "供应商拒绝授权",
                             429 => "供应商限流或配额不足",
-                            502 | 503 | 504 if transient_gateway => {
+                            502..=504 if transient_gateway => {
                                 "上游网关临时异常，响应头前已安全重试"
                             }
                             500..=599 => "供应商或中转服务异常，未自动重放请求",

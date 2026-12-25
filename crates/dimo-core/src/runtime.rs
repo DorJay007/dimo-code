@@ -824,7 +824,7 @@ async fn run_active(
                             for path in &modified_paths {
                                 policy.record_failure(
                                     path,
-                                    &chk.tool,
+                                    chk.tool,
                                     &chk.diagnostics.join("; "),
                                     step,
                                     fail_idx,
