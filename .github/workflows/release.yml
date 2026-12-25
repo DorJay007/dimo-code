@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0). Defaults to current ref name."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: dimo-code-aarch64-apple-darwin.tar.gz
+            archive: tar.gz
+            bin_name: dimo-code
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: dimo-code-x86_64-apple-darwin.tar.gz
+            archive: tar.gz
+            bin_name: dimo-code
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: dimo-code-x86_64-unknown-linux-gnu.tar.gz
+            archive: tar.gz
+            bin_name: dimo-code
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: dimo-code-aarch64-unknown-linux-gnu.tar.gz
+            archive: tar.gz
+            bin_name: dimo-code
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: dimo-code-x86_64-pc-windows-msvc.zip
+            archive: zip
+            bin_name: dimo-code.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Ensure Rust target installed
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --locked --bin dimo-code --target ${{ matrix.target }}
+
+      - name: Package tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "stage/${{ matrix.bin_name }}"
+          chmod 0755 "stage/${{ matrix.bin_name }}"
+          tar -czf "dist/${{ matrix.asset }}" -C stage "${{ matrix.bin_name }}"
+          tar -tzf "dist/${{ matrix.asset }}"
+          ls -lh "dist/${{ matrix.asset }}"
+
+      - name: Package zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path stage, dist -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "stage/${{ matrix.bin_name }}" -Force
+          Compress-Archive -Path "stage/${{ matrix.bin_name }}" -DestinationPath "dist/${{ matrix.asset }}" -Force
+          Get-Item "dist/${{ matrix.asset }}" | Format-List Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          LC_ALL=C sha256sum dimo-code-* > checksums.txt
+          cat checksums.txt
+
+      - name: Create release notes
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          cat <<EOF > release-notes.md
+          # Dimo Code ${TAG}
+
+          Pure-Rust terminal coding agent CLI with append-only prompt cache optimization, anti-degradation context engineering, four-protocol BYOK support, local hybrid search, pure-Rust stdio MCP, and native headless \`exec\` mode.
+
+          纯 Rust 架构的终端编程助手 CLI，内置 Append-Only Prompt Cache 前缀稳定引擎、防降智上下文压缩与蒸馏管线、四协议 BYOK、本地混合检索、纯 Rust stdio MCP 与原生无头 \`exec\` 模式。
+
+          ---
+
+          ## One-Line Install / 一键安装
+
+          ### macOS & Linux
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.sh | sh
+          \`\`\`
+
+          ### Windows (PowerShell)
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/DorJay007/dimo-code/main/install.ps1 | iex
+          \`\`\`
+
+          ### Install from Source (Cargo)
+          \`\`\`sh
+          cargo install --git https://github.com/DorJay007/dimo-code --bin dimo-code
+          \`\`\`
+
+          ---
+
+          ## Prebuilt Binaries / 预编译产物
+
+          | Platform / 平台 | Target | Archive |
+          | :--- | :--- | :--- |
+          | macOS (Apple Silicon) | \`aarch64-apple-darwin\` | \`dimo-code-aarch64-apple-darwin.tar.gz\` |
+          | macOS (Intel) | \`x86_64-apple-darwin\` | \`dimo-code-x86_64-apple-darwin.tar.gz\` |
+          | Linux (x86_64) | \`x86_64-unknown-linux-gnu\` | \`dimo-code-x86_64-unknown-linux-gnu.tar.gz\` |
+          | Linux (arm64) | \`aarch64-unknown-linux-gnu\` | \`dimo-code-aarch64-unknown-linux-gnu.tar.gz\` |
+          | Windows (x86_64) | \`x86_64-pc-windows-msvc\` | \`dimo-code-x86_64-pc-windows-msvc.zip\` |
+
+          All release archives are verified against \`checksums.txt\` (SHA-256) automatically by the installer scripts.
+          所有安装包均附带 \`checksums.txt\`，安装脚本会自动完成 SHA-256 校验后再安装。
+          EOF
+
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --title "Dimo Code ${RELEASE_TAG}" --notes-file release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" artifacts/* --repo "${GITHUB_REPOSITORY}" --title "Dimo Code ${RELEASE_TAG}" --notes-file release-notes.md
+          fi
