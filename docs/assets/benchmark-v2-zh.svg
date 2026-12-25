@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 744" width="1120" height="744" fill="none">
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1118.5" height="742.5" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#0F172A">Dimo v2 vs Dimo 1.2.0 — 真实复测数据看板</text>
+  <text x="36" y="66" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" fill="#475569">170 次真实上游 API 请求配对复测 · 同模型、同公开测试集对比</text>
+
+  <!-- Top-Right Legend -->
+  <rect x="748" y="24" width="336" height="32" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="764" y="34" width="12" height="12" rx="3" fill="#CBD5E1"/>
+  <text x="782" y="44" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#475569">Dimo 1.2.0（基线）</text>
+  <rect x="914" y="34" width="12" height="12" rx="3" fill="#2563EB"/>
+  <text x="932" y="44" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#0F172A">Dimo v2（纯 Rust）</text>
+
+  <line x1="36" y1="84" x2="1084" y2="84" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ==================== TOP 4 KPI CARDS ==================== -->
+  <!-- KPI 1: Prefix Consistency (Dark Anchor) -->
+  <rect x="36" y="98" width="250" height="108" rx="12" fill="#0F172A"/>
+  <text x="54" y="124" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#94A3B8">逐字节前缀一致率</text>
+  <text x="54" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="30" font-weight="700" fill="#34D399">100%</text>
+  <text x="54" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#CBD5E1">0 prefix_drift · 0 cacheCliff</text>
+
+  <!-- KPI 2: Turn 3 Cache Hit -->
+  <rect x="302" y="98" width="250" height="108" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <rect x="314" y="98.5" width="226" height="3.5" rx="1.75" fill="#10B981"/>
+  <text x="320" y="124" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#475569">第 3 轮缓存命中率</text>
+  <text x="320" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="700" fill="#059669">+23.9 pp</text>
+  <text x="320" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#475569">44.2% → 68.1% · 卡死题数 16 → 0</text>
+
+  <!-- KPI 3: Uncached Input Tokens -->
+  <rect x="568" y="98" width="250" height="108" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <rect x="580" y="98.5" width="226" height="3.5" rx="1.75" fill="#2563EB"/>
+  <text x="586" y="124" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#475569">未缓存输入 Token（主计费项）</text>
+  <text x="586" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="700" fill="#2563EB">-19.1%</text>
+  <text x="586" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#475569">221,338 → 179,025</text>
+
+  <!-- KPI 4: CLI Non-Model Overhead -->
+  <rect x="834" y="98" width="250" height="108" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <rect x="846" y="98.5" width="226" height="3.5" rx="1.75" fill="#4F46E5"/>
+  <text x="852" y="124" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#475569">CLI 非模型开销（均值）</text>
+  <text x="852" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="28" font-weight="700" fill="#4F46E5">-98.9%</text>
+  <text x="852" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#475569">2,666.6 ms → 29.4 ms</text>
+
+  <!-- ==================== HORIZONTAL COMPARISON PANEL ==================== -->
+  <rect x="36" y="222" width="1048" height="472" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+
+  <!-- Table Header -->
+  <text x="56" y="250" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#475569">核心指标</text>
+  <text x="296" y="250" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#475569">Dimo 1.2.0（灰）vs Dimo v2（彩）比例条形图</text>
+  <text x="744" y="250" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#475569">实测数值（1.2.0 → v2）</text>
+  <text x="1062" y="250" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#475569">收益幅度</text>
+  <line x1="56" y1="262" x2="1064" y2="262" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Subtle Vertical Gridlines inside Bar Column (x=296..716, width=420) -->
+  <line x1="296" y1="268" x2="296" y2="682" stroke="#CBD5E1" stroke-width="1"/>
+  <line x1="401" y1="268" x2="401" y2="682" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="506" y1="268" x2="506" y2="682" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="611" y1="268" x2="611" y2="682" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="716" y1="268" x2="716" y2="682" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Row 1: Turn 3 Cache Hit Rate (0-100% scale: 44.2% = 186px, 68.1% = 286px) -->
+  <text x="56" y="294" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">第 3 轮缓存命中率</text>
+  <text x="56" y="313" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↑ 越高越好 · 卡死题数 16 → 0</text>
+  <rect x="296" y="279" width="186" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="297" width="286" height="13" rx="4" fill="#10B981"/>
+  <text x="744" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">44.2%</text>
+  <text x="744" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#059669">v2.0</text>
+  <text x="794" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">68.1%</text>
+  <rect x="962" y="282" width="102" height="28" rx="14" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="1013" y="301" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#047857">+23.9 pp</text>
+  <line x1="56" y1="326" x2="1064" y2="326" stroke="#F1F5F9" stroke-width="1"/>
+
+  <!-- Row 2: Overall Cache Hit Rate (0-100% scale: 33.0% = 139px, 49.5% = 208px) -->
+  <text x="56" y="352" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">总体缓存命中率</text>
+  <text x="56" y="371" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↑ 越高越好 · 命中题数 29/50 → 42/50</text>
+  <rect x="296" y="337" width="139" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="355" width="208" height="13" rx="4" fill="#10B981"/>
+  <text x="744" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">33.0%</text>
+  <text x="744" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#059669">v2.0</text>
+  <text x="794" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">49.5%</text>
+  <rect x="962" y="340" width="102" height="28" rx="14" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="1013" y="359" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#047857">+16.5 pp</text>
+  <line x1="56" y1="384" x2="1064" y2="384" stroke="#F1F5F9" stroke-width="1"/>
+
+  <!-- Row 3: Uncached Input Tokens (420px vs 340px) -->
+  <text x="56" y="410" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">未缓存输入 Token</text>
+  <text x="56" y="429" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↓ 越低越省 · 主要计费输入项</text>
+  <rect x="296" y="395" width="420" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="413" width="340" height="13" rx="4" fill="#2563EB"/>
+  <text x="744" y="407" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="407" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">221,338</text>
+  <text x="744" y="426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2563EB">v2.0</text>
+  <text x="794" y="426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">179,025</text>
+  <rect x="962" y="398" width="102" height="28" rx="14" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="1013" y="417" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#1D4ED8">-19.1%</text>
+  <line x1="56" y1="442" x2="1064" y2="442" stroke="#F1F5F9" stroke-width="1"/>
+
+  <!-- Row 4: Output Tokens (420px vs 330px) -->
+  <text x="56" y="468" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">输出 Token</text>
+  <text x="56" y="487" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↓ 越低越省 · 减少冗余试错输出</text>
+  <rect x="296" y="453" width="420" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="471" width="330" height="13" rx="4" fill="#2563EB"/>
+  <text x="744" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">49,779</text>
+  <text x="744" y="484" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2563EB">v2.0</text>
+  <text x="794" y="484" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">39,125</text>
+  <rect x="962" y="456" width="102" height="28" rx="14" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="1013" y="475" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#1D4ED8">-21.4%</text>
+  <line x1="56" y1="500" x2="1064" y2="500" stroke="#F1F5F9" stroke-width="1"/>
+
+  <!-- Row 5: CLI Non-Model Overhead (420px vs 6px) -->
+  <text x="56" y="526" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">CLI 非模型开销（均值）</text>
+  <text x="56" y="545" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↓ 越低越快 · 纯 Rust 本地执行引擎</text>
+  <rect x="296" y="511" width="420" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="529" width="6" height="13" rx="3" fill="#4F46E5"/>
+  <text x="744" y="523" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="523" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">2,666.6 ms</text>
+  <text x="744" y="542" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#4F46E5">v2.0</text>
+  <text x="794" y="542" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">29.4 ms</text>
+  <rect x="962" y="514" width="102" height="28" rx="14" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="1013" y="533" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#3730A3">-98.9%</text>
+  <line x1="56" y1="558" x2="1064" y2="558" stroke="#F1F5F9" stroke-width="1"/>
+
+  <!-- Row 6: Completed Task Latency P50 (0-40s scale: 20.25s = 213px, 15.50s = 163px) -->
+  <text x="56" y="584" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">完成题耗时 P50</text>
+  <text x="56" y="603" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↓ 越低越快 · 0–40s 统一时间标尺</text>
+  <rect x="296" y="569" width="213" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="587" width="163" height="13" rx="4" fill="#4F46E5"/>
+  <text x="744" y="581" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="581" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">20.25 s</text>
+  <text x="744" y="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#4F46E5">v2.0</text>
+  <text x="794" y="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">15.50 s</text>
+  <rect x="962" y="572" width="102" height="28" rx="14" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="1013" y="591" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#3730A3">-23.5%</text>
+  <line x1="56" y1="616" x2="1064" y2="616" stroke="#F1F5F9" stroke-width="1"/>
+
+  <!-- Row 7: Completed Task Latency P90 (0-40s scale: 35.70s = 375px, 22.30s = 234px) -->
+  <text x="56" y="642" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">完成题耗时 P90</text>
+  <text x="56" y="661" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#64748B">↓ 越低越快 · 长尾延迟显著收敛</text>
+  <rect x="296" y="627" width="375" height="13" rx="4" fill="#CBD5E1"/>
+  <rect x="296" y="645" width="234" height="13" rx="4" fill="#4F46E5"/>
+  <text x="744" y="639" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94A3B8">1.2.0</text>
+  <text x="794" y="639" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">35.70 s</text>
+  <text x="744" y="658" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#4F46E5">v2.0</text>
+  <text x="794" y="658" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">22.30 s</text>
+  <rect x="962" y="630" width="102" height="28" rx="14" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="1013" y="649" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#3730A3">-37.5%</text>
+
+  <!-- Footnote -->
+  <text x="36" y="722" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#64748B">数据注脚：同模型、同 50 题公开多语言基准（Python / Go / Rust）+ 3 题多轮缓存压测（170 次真实请求），对比 Dimo v2 与 Dimo 1.2.0。</text>
+</svg>

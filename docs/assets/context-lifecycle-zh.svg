@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 712" width="1120" height="712" fill="none">
+  <defs>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M2 1.5 L8.5 5 L2 8.5" fill="none" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M2 1.5 L8.5 5 L2 8.5" fill="none" stroke="#2563EB" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M2 1.5 L8.5 5 L2 8.5" fill="none" stroke="#D97706" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M2 1.5 L8.5 5 L2 8.5" fill="none" stroke="#4F46E5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1118.5" height="710.5" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#0F172A">上下文与缓存生命周期状态机</text>
+  <text x="36" y="66" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" fill="#475569">单轮入口降噪蒸馏 → Append-Only 稳前缀追加 → 分段哈希校验 → 两阶段水位冷凝与里程碑交接</text>
+
+  <rect x="852" y="24" width="232" height="28" rx="14" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1"/>
+  <text x="968" y="42" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#047857">冷凝间隔内严格 Append-Only</text>
+
+  <line x1="36" y1="84" x2="1084" y2="84" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ==================== SECTION A: HOT PATH ==================== -->
+  <rect x="36" y="98" width="1048" height="260" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+
+  <!-- Section A Header -->
+  <rect x="52" y="110" width="90" height="20" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="97" y="124" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#047857">HOT PATH</text>
+  <text x="154" y="124" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">常规轮次主链路（零额外 LLM 调用 · 保 KV Cache 前缀）</text>
+  <text x="1068" y="124" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#64748B">0 prefix_drift · 0 cacheCliff</text>
+
+  <!-- Step 1: Tool Output -->
+  <rect x="52" y="142" width="132" height="106" rx="10" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.2"/>
+  <rect x="64" y="152" width="54" height="18" rx="9" fill="#E2E8F0"/>
+  <text x="91" y="165" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#334155">INPUT</text>
+  <text x="64" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Tool Output</text>
+  <text x="64" y="209" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#475569">Shell / 文件读取</text>
+  <text x="64" y="226" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#475569">检索与编译日志</text>
+
+  <line x1="184" y1="195" x2="204" y2="195" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Step 2: Tier 1 RTK -->
+  <rect x="206" y="142" width="148" height="106" rx="10" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+  <rect x="218" y="152" width="56" height="18" rx="9" fill="#DBEAFE"/>
+  <text x="246" y="165" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1D4ED8">TIER 1</text>
+  <text x="218" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">RTK 规则过滤</text>
+  <text x="218" y="209" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">剥离 ANSI 控符与</text>
+  <text x="218" y="226" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">进度条 / 冗余构建行</text>
+
+  <line x1="354" y1="195" x2="374" y2="195" stroke="#2563EB" stroke-width="1.6" marker-end="url(#arr-blue)"/>
+
+  <!-- Step 3: Tier 2 Rust Distill -->
+  <rect x="376" y="142" width="170" height="106" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+  <rect x="388" y="152" width="94" height="18" rx="9" fill="#2563EB"/>
+  <text x="435" y="165" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">TIER 2 · &lt;1ms</text>
+  <text x="388" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">纯 Rust 结构蒸馏</text>
+  <text x="388" y="209" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">提取报错 / 测试摘要 / 骨架</text>
+  <text x="388" y="226" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#1D4ED8">原文归档 obs_&lt;hash&gt;</text>
+
+  <line x1="546" y1="195" x2="566" y2="195" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Step 4: LoopGuard -->
+  <rect x="568" y="142" width="146" height="106" rx="10" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.2"/>
+  <rect x="580" y="152" width="56" height="18" rx="9" fill="#FEF3C7"/>
+  <text x="608" y="165" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#B45309">GUARD</text>
+  <text x="580" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">LoopGuard</text>
+  <text x="580" y="209" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">重复工具调用拦截</text>
+  <text x="580" y="226" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">阻断无效轮次空转</text>
+
+  <line x1="714" y1="195" x2="734" y2="195" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Step 5: Append-Only History -->
+  <rect x="736" y="142" width="156" height="106" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+  <rect x="748" y="152" width="88" height="18" rx="9" fill="#D1FAE5"/>
+  <text x="792" y="165" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#047857">APPEND-ONLY</text>
+  <text x="748" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Append-Only 历史</text>
+  <text x="748" y="209" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">仅尾部追加新消息</text>
+  <text x="748" y="226" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#334155">旧前缀逐字节锁定</text>
+
+  <line x1="892" y1="195" x2="912" y2="195" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Step 6: PrefixDiffGuard -->
+  <rect x="914" y="142" width="154" height="106" rx="10" fill="#0F172A"/>
+  <rect x="926" y="152" width="76" height="18" rx="9" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <text x="964" y="165" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#34D399">PRE-FLIGHT</text>
+  <text x="926" y="189" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">PrefixDiffGuard</text>
+  <text x="926" y="209" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#CBD5E1">发送前分段哈希校验</text>
+  <text x="926" y="226" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11" fill="#94A3B8">校验通过 → 上游 API</text>
+
+  <!-- Side Branch: ObservationStore -->
+  <line x1="461" y1="248" x2="461" y2="277" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+  <text x="451" y="267" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="600" fill="#2563EB">超阈值原文归档（&gt;4 KiB）</text>
+
+  <rect x="268" y="280" width="386" height="62" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="284" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">ObservationStore</text>
+  <text x="424" y="302" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#2563EB">内容寻址原文库（obs_&lt;hash&gt;）</text>
+  <text x="284" y="325" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#475569">蒸馏不丢真源 · 需要精确细节时按行区段回读原始输出</text>
+
+  <!-- Recall Path back to Append-Only History -->
+  <path d="M 654 311 L 814 311 L 814 251" fill="none" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+  <rect x="670" y="290" width="132" height="18" rx="4" fill="#EFF6FF"/>
+  <text x="736" y="303" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#1D4ED8">read_observation 回读</text>
+
+  <!-- ==================== TRANSITION GUTTER ==================== -->
+  <!-- Left Trigger: Watermark -->
+  <line x1="380" y1="358" x2="380" y2="369" stroke="#D97706" stroke-width="1.6"/>
+  <rect x="132" y="369" width="496" height="28" rx="14" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="380" y="387" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#B45309">触及上下文水位上限时触发批量冷凝（默认 48k tokens 或窗口 75%）</text>
+  <line x1="380" y1="397" x2="380" y2="412" stroke="#D97706" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+
+  <!-- Right Trigger: Milestone -->
+  <line x1="913" y1="358" x2="913" y2="369" stroke="#4F46E5" stroke-width="1.6"/>
+  <rect x="768" y="369" width="290" height="28" rx="14" fill="#EEF2FF" stroke="#6366F1" stroke-width="1.2"/>
+  <text x="913" y="387" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#3730A3">里程碑节点一键导出 / 切换新会话</text>
+  <line x1="913" y1="397" x2="913" y2="412" stroke="#4F46E5" stroke-width="1.6" marker-end="url(#arr-indigo)"/>
+
+  <!-- ==================== SECTION B: WATERMARK COMPACTION & HANDOFF ==================== -->
+  <!-- Left Group: Two-Stage Watermark Compaction -->
+  <rect x="36" y="414" width="688" height="258" rx="12" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.3"/>
+  <rect x="52" y="426" width="168" height="20" rx="10" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1"/>
+  <text x="136" y="440" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#B45309">WATERMARK COMPACTION</text>
+  <text x="232" y="441" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">两阶段水位批量冷凝（保护近期热轮次）</text>
+
+  <!-- Stage 1 -->
+  <rect x="52" y="458" width="296" height="198" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.2"/>
+  <rect x="66" y="470" width="166" height="20" rx="10" fill="#F59E0B"/>
+  <text x="149" y="484" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">Stage 1 · 零额外 LLM 调用</text>
+  <text x="66" y="512" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">可逆结构掩码 &amp; 失败折叠</text>
+  <line x1="66" y1="523" x2="334" y2="523" stroke="#FDE68A" stroke-width="1"/>
+  <text x="66" y="545" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 旧文件读入折叠为 AST 骨架</text>
+  <text x="66" y="569" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 已解决 FailureSpan 折叠为 PitfallLesson</text>
+  <text x="66" y="593" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 保留 obs_&lt;hash&gt; 归档指针，全程可逆</text>
+  <text x="66" y="617" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 优先纯本地释放预算，达标即停止</text>
+  <rect x="66" y="629" width="268" height="18" rx="4" fill="#FEF3C7"/>
+  <text x="200" y="642" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#92400E">0 extra tokens · reversible AST mask</text>
+
+  <!-- Arrow Stage 1 -> Stage 2 -->
+  <text x="380" y="544" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="600" fill="#B45309">仍超水位</text>
+  <line x1="350" y1="557" x2="408" y2="557" stroke="#D97706" stroke-width="1.8" marker-end="url(#arr-amber)"/>
+
+  <!-- Stage 2 -->
+  <rect x="412" y="458" width="296" height="198" rx="10" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.2"/>
+  <rect x="426" y="470" width="168" height="20" rx="10" fill="#E11D48"/>
+  <text x="510" y="484" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">Stage 2 · 仅超低水位触发</text>
+  <text x="426" y="512" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">真源账本 + 5 段增量合并</text>
+  <line x1="426" y1="523" x2="694" y2="523" stroke="#FECDD3" stroke-width="1"/>
+  <text x="426" y="545" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 工具事件确定性派生真源账本</text>
+  <text x="426" y="569" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 5 段结构化 Delta-Only 增量合并</text>
+  <text x="426" y="593" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 优先交由 auxModel，节省主模型消耗</text>
+  <text x="426" y="617" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#334155">• 冷凝后立即重新锁定 Append-Only 前缀</text>
+  <rect x="426" y="629" width="268" height="18" rx="4" fill="#FFE4E6"/>
+  <text x="560" y="642" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#9F1239">event ledger · 5-section delta merge</text>
+
+  <!-- Right Group: Handoff Capsule -->
+  <rect x="742" y="414" width="342" height="258" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1.2"/>
+  <rect x="758" y="426" width="132" height="20" rx="10" fill="#312E81" stroke="#6366F1" stroke-width="1"/>
+  <text x="824" y="440" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#C7D2FE">MILESTONE HANDOFF</text>
+
+  <text x="758" y="471" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">/handoff 交接胶囊（≤10 KiB）</text>
+  <text x="758" y="492" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#94A3B8">打包关键状态切入全新干净会话，甩掉历史包袱</text>
+
+  <!-- Inner JSON capsule preview -->
+  <rect x="758" y="506" width="310" height="114" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <text x="772" y="527" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#38BDF8">phase &amp; remaining_steps</text>
+  <text x="1054" y="527" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#94A3B8">阶段与剩余步骤</text>
+  <text x="772" y="551" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#34D399">active_constraints</text>
+  <text x="1054" y="551" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#94A3B8">约束与文件账本</text>
+  <text x="772" y="575" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#FBBF24">pitfall_lessons</text>
+  <text x="1054" y="575" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#94A3B8">已验证避坑经验</text>
+  <text x="772" y="599" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#C4B5FD">ast_anchors + obs_&lt;hash&gt;</text>
+  <text x="1054" y="599" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#94A3B8">符号与原文指针</text>
+
+  <rect x="758" y="630" width="310" height="26" rx="6" fill="#1E3A8A"/>
+  <text x="913" y="647" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#DBEAFE">分配全新 cache_session_id · 轻装低成本续跑</text>
+
+  <!-- Footer -->
+  <text x="36" y="694" font-family="system-ui, -apple-system, 'PingFang SC', 'Segoe UI', sans-serif" font-size="11.5" fill="#64748B">核心不变量：常规轮次零额外模型调用 · ObservationStore 原文归档保障可回溯 · 两阶段水位冷凝避免频繁改写破坏上游 KV Cache</text>
+</svg>

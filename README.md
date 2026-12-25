@@ -374,34 +374,19 @@ All subcommands accept the global flags `-C, --cwd <PATH>` and `--provider <ID>`
 
 The workspace consists of two `#![forbid(unsafe_code)]` Rust crates. `dimo-cli` depends unidirectionally on `dimo-core`, while `dimo-core` emits typed runtime events without coupling to any terminal UI:
 
-```text
-+-----------------------------------------------------------------------------+
-|                            crates/dimo-cli                                  |
-|  +------------------+   +-----------------------+   +--------------------+  |
-|  | Clap CLI & Cmds  |   | Ratatui Native TUI    |   | Headless `exec`    |  |
-|  | (config/doctor/  |   | (slash cmds, diff/v,  |   | (JSONL events,     |  |
-|  |  index/mcp/txn)  |   |  4-tier approval)     |   |  workflow/budget)  |  |
-|  +--------+---------+   +-----------+-----------+   +---------+----------+  |
-+-----------|-------------------------|-------------------------|-------------+
-            |                         v                         |
-+-----------|---------------------------------------------------|-------------+
-|           v                 crates/dimo-core                  v             |
-|  +-----------------------------------------------------------------------+  |
-|  | runtime : Append-Only Cache · PrefixDiffGuard · Transport Retry       |  |
-|  |           3-Tier Ingress · ObservationStore · Watermark Compaction    |  |
-|  |           HandoffCapsule · ModelRouter · Subagents · Workflow/Budget  |  |
-|  +-----------------------------------------------------------------------+  |
-|  +------------------+  +-------------------+  +--------------------------+  |
-|  | tools            |  | transaction       |  | ecosystem & state        |  |
-|  | - Tree-sitter    |  | - Pre-commit AST  |  | - config (4-protocol)    |  |
-|  | - BM25 + Vector  |  |   syntax guard    |  | - mcp (pure-Rust stdio)  |  |
-|  | - code-graph     |  | - Atomic staging  |  | - skills (SKILL.md)      |  |
-|  | - Git / Shell    |  | - undo/redo/recov |  | - memory_store / session |  |
-|  +------------------+  +-------------------+  +--------------------------+  |
-+-----------------------------------------------------------------------------+
-```
+<p align="center">
+  <img src="./docs/assets/architecture-en.svg" alt="Dimo Code v2.0.0 Pure-Rust Modular Architecture" width="100%" />
+</p>
 
-### 5.2 Key Engineering Mechanisms
+### 5.2 Context & Prompt Cache Lifecycle
+
+On the per-turn hot path, tool outputs flow through **RTK rule filtering**, **pure-Rust local structural distillation (`<1ms`, archiving raw outputs to `ObservationStore`)**, **`LoopGuard` repetition blocking**, **Append-Only history**, and **`PrefixDiffGuard` pre-flight segment hashing**. Two-stage watermark compaction or `/handoff` capsule export runs only when hitting the soft cap or an explicit milestone:
+
+<p align="center">
+  <img src="./docs/assets/context-lifecycle-en.svg" alt="Dimo Code Context and Prompt Cache Lifecycle State Machine" width="100%" />
+</p>
+
+#### Key Engineering Mechanisms
 
 1. **Append-Only Multi-Turn Caching & Prefix Stability**
    - Keeps message prefixes strictly append-only between compaction boundaries, backed by `PrefixDiffGuard` verification and a stable `cache_session_id` to minimize KV cache invalidation across turns.
@@ -421,6 +406,14 @@ The workspace consists of two `#![forbid(unsafe_code)]` Rust crates. `dimo-cli` 
    - **Pure-Rust stdio MCP Client**: Merges `cli-config.json` with project `.dimo/mcp.json` / `.dimo-code/mcp.json` and canonicalizes JSON tool schemas lexicographically to preserve prefix determinism.
    - **Progressive Skills & Long-Term Memory**: Discovers `SKILL.md` skills and loads bodies on demand via `load_skill`; captures startup index snapshots once so system prefixes never mutate mid-session.
    - **Parallel Read-Only Exploration & Verification Loops**: Runs concurrent read-only `delegate_explore` subagents (with optional `--subagent-model`) alongside an explicit `Plan -> Execute -> Verify` state machine and configurable budget guardrails.
+
+### 5.3 Live Replay Benchmark (Dimo v2 vs Dimo 1.2.0)
+
+Across a paired evaluation using the same model on 50 public polyglot tasks (Python / Go / Rust) plus 3 multi-turn cache stress tasks (**170 real upstream API requests**), the pure-Rust v2 engine improves prefix stability, multi-turn cache hit rates, token consumption, and local CLI overhead:
+
+<p align="center">
+  <img src="./docs/assets/benchmark-v2-en.svg" alt="Dimo v2 vs Dimo 1.2.0 Live Replay Benchmark Dashboard" width="100%" />
+</p>
 
 ---
 
