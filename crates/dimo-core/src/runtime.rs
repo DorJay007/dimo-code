@@ -242,6 +242,7 @@ impl Usage {
             .as_u64()
             .or_else(|| u["input_tokens_details"]["cache_creation_tokens"].as_u64())
             .or_else(|| u["cache_creation_input_tokens"].as_u64())
+            && (protocol == Anthropic || written > 0)
         {
             self.cache_write_tokens = Some(written);
         }

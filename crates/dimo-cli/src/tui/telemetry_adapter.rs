@@ -725,6 +725,7 @@ impl TelemetryAdapter {
                 let cwrite = rec
                     .usage
                     .cache_write_tokens
+                    .filter(|&w| w > 0)
                     .map(format_compact)
                     .unwrap_or_else(|| "-".to_owned());
 
@@ -790,8 +791,9 @@ impl TelemetryAdapter {
                     },
                     rec.usage
                         .cache_write_tokens
+                        .filter(|&w| w > 0)
                         .map(|value| value.to_string())
-                        .unwrap_or_else(|| "n/a".to_owned()),
+                        .unwrap_or_else(|| "-".to_owned()),
                     rec.cache_hit_pct
                         .map(|p| format!("{p}%"))
                         .unwrap_or_else(|| "n/a".to_owned()),
@@ -842,6 +844,7 @@ impl TelemetryAdapter {
                     },
                     main_u
                         .cache_write_tokens
+                        .filter(|&w| w > 0)
                         .map(format_compact)
                         .unwrap_or_else(|| "-".to_owned()),
                 ),
@@ -1223,5 +1226,42 @@ mod tests {
         let real_cliff = tel.turns.last().unwrap().cliff.expect("real unexpected drop must alert");
         assert_eq!(real_cliff.severity, CliffSeverity::Red);
         assert_eq!(tel.cliff_count(), 1);
+    }
+
+    #[test]
+    fn usage_card_renders_dash_for_none_or_zero_cache_write_tokens() {
+        let mut tel = TelemetryAdapter::default();
+        tel.record_usage(
+            1,
+            false,
+            "gpt-6.3-astra",
+            Usage {
+                input_tokens: 10_000,
+                cached_tokens: 8_500,
+                cache_reported: true,
+                cache_write_tokens: None,
+                output_tokens: 120,
+                ..Default::default()
+            },
+        );
+        tel.record_usage(
+            2,
+            false,
+            "gpt-6.3-astra",
+            Usage {
+                input_tokens: 12_000,
+                cached_tokens: 9_600,
+                cache_reported: true,
+                cache_write_tokens: Some(0),
+                output_tokens: 150,
+                ..Default::default()
+            },
+        );
+        let mut feed = Feed::default();
+        let theme = Theme::from_mode(super::super::theme::ThemeMode::Dark, false);
+        tel.render_usage_card(&mut feed, "gpt-6.3-astra", None, &theme);
+        let detail = feed.details.items.values().next().expect("usage detail");
+        assert!(detail.text.contains("cache_write=-"), "{}", detail.text);
+        assert!(!detail.text.contains("cache_write=0"), "{}", detail.text);
     }
 }

@@ -3644,3 +3644,176 @@ async fn compaction_drops_to_low_watermark_reports_real_savings_and_suppresses_r
         "intentional post-compaction rebuild must not emit cache_cliff=true: {cliffs:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_checkpoint_is_never_bypassed_after_budget_calibration_jitter_and_zero_cache_write_is_none() {
+    use dimo_core::runtime::{ExtendedDiagnostic, ObservationStore};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for idx in 1..=3 {
+        let mut src = format!("pub fn fn_{idx}(x: usize) -> usize {{\n");
+        for line in 0..175 {
+            src.push_str(&format!("    let n_{line} = x + {line}; // calibration jitter test file {idx}\n"));
+        }
+        src.push_str("    x + 1\n}\n");
+        std::fs::write(root.path().join(format!("j{idx}.rs")), src).unwrap();
+    }
+    // Small j4 (~3 KiB) so Turn 5's uncompacted stats.original (~40 KiB) stays below Turn 5's
+    // jittered high_watermark (~45 KiB), exactly reproducing the #19 -> #20 -> #21 ping-pong!
+    let mut small_j4 = String::from("pub fn fn_4(x: usize) -> usize {\n");
+    for line in 0..40 {
+        small_j4.push_str(&format!("    let s_{line} = x + {line}; // small file 4\n"));
+    }
+    small_j4.push_str("    x + 1\n}\n");
+    std::fs::write(root.path().join("j4.rs"), small_j4).unwrap();
+
+    let make_call = |id: &str, path: &str, inp: u64, cached: u64| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": inp,
+                        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
+                        "output_tokens": 20
+                    },
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": id,
+                        "name": "read_file",
+                        "arguments": json!({"path": path}).to_string()
+                    }]
+                }
+            })
+        )
+    };
+    let done_frame = |inp: u64, cached: u64| {
+        format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":"no ping-pong"}),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": inp,
+                        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
+                        "output_tokens": 20
+                    },
+                    "output": [{"type":"message","content":[{"type":"output_text","text":"no ping-pong"}]}]
+                }
+            })
+        )
+    };
+
+    // Context window = 64_000 -> input_tokens_limit = 48_000.
+    // On Turn 3 (~26 KiB), high reported input_tokens (26_000) calibrates bytes_per_thousand to 1000,
+    // making limit = 48_000 and window_high = 36_000 -> Turn 4 (~37 KiB) triggers Stage 1 compaction!
+    // On Turn 4 (compacted ~16 KiB), low reported input_tokens (4_000) calibrates bytes_per_thousand
+    // UP by +250 -> 1250, pushing window_high to 45_000 > Turn 5's uncompacted stats.original (~40 KiB)!
+    // Hysteresis MUST keep Turn 5 on the saved Stage 1 checkpoint (zero ping-pong, zero PrefixDrift).
+    let (addr, server) = spawn_raw_transport_server(vec![
+        MockTransportAction::HttpStatus(200, make_call("c1", "j1.rs", 2_000, 0)),
+        MockTransportAction::HttpStatus(200, make_call("c2", "j2.rs", 15_000, 1_900)),
+        MockTransportAction::HttpStatus(200, make_call("c3", "j3.rs", 26_000, 14_900)),
+        MockTransportAction::HttpStatus(200, make_call("c4", "j4.rs", 4_000, 500)),
+        MockTransportAction::HttpStatus(200, done_frame(5_000, 3_996)),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr}"),
+        "historySummary": false
+    }))
+    .unwrap();
+
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.configure_retrieval(true, true, home.path()).unwrap();
+    policy.enable_project_files().unwrap();
+    policy.enable_observation_store(Arc::new(ObservationStore::new_memory()));
+    policy.set_freeze_tools(true);
+
+    let drifts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drift_sink = drifts.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::PrefixDrift(d) = diag {
+            drift_sink
+                .lock()
+                .unwrap()
+                .push(format!("step{}:{}", d.step, d.segment));
+        }
+    }));
+
+    let observed_usages = Arc::new(Mutex::new(Vec::<dimo_core::runtime::Usage>::new()));
+    let usage_sink = observed_usages.clone();
+    let msgs = vec![json!({"role": "user", "content": "Read j1..j4"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 64_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run_observed(
+        &provider,
+        turn,
+        |_| Ok(()),
+        Some(Arc::new(move |diag| {
+            if let Detail::Usage { usage } = diag.detail {
+                usage_sink.lock().unwrap().push(usage);
+            }
+        })),
+    )
+    .await
+    .unwrap();
+
+    let raw_reqs = server.join().unwrap();
+    assert_eq!(raw_reqs.len(), 5);
+    // Turn 4 compacted (smaller than Turn 3); Turn 5 MUST stay compacted (never jump back up > Turn 3 + j4!)
+    assert!(
+        raw_reqs[3].len() < raw_reqs[2].len(),
+        "Turn 4 must compact: {} -> {}",
+        raw_reqs[2].len(),
+        raw_reqs[3].len()
+    );
+    assert!(
+        raw_reqs[4].len() < raw_reqs[3].len() + 14_000,
+        "Turn 5 must reuse saved checkpoint (no uncompacted ping-pong): turn4={} turn5={}",
+        raw_reqs[3].len(),
+        raw_reqs[4].len()
+    );
+    // Byte-exact append-only prefix from Turn 4 -> Turn 5 (zero PrefixDrift!)
+    assert!(
+        drifts.lock().unwrap().is_empty(),
+        "unexpected PrefixDrift: {:?}",
+        drifts.lock().unwrap()
+    );
+    let r4: Value = serde_json::from_slice(&raw_reqs[3]).unwrap();
+    let r5: Value = serde_json::from_slice(&raw_reqs[4]).unwrap();
+    assert!(
+        r5["input"]
+            .as_array()
+            .unwrap()
+            .starts_with(r4["input"].as_array().unwrap()),
+        "Turn 5 input must be strictly append-only on top of Turn 4 compacted prefix"
+    );
+
+    // OpenAI Responses explicit `cache_write_tokens: 0` must deserialize as None (not Some(0))!
+    let usages = observed_usages.lock().unwrap();
+    assert!(!usages.is_empty());
+    assert!(
+        usages.iter().all(|u| u.cache_write_tokens.is_none()),
+        "OpenAI Responses zero cache_write_tokens must stay None: {:?}",
+        usages.iter().map(|u| u.cache_write_tokens).collect::<Vec<_>>()
+    );
+}

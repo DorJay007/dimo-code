@@ -635,11 +635,14 @@ fn enforce_working_set_budget(mut ledger: Value, budget_bytes: usize) -> Value {
 /// (for code reads), RTK error headers (for shell), or 1-line Pitfall Lessons (for resolved failures),
 /// while storing 100% lossless originals in `ObservationStore` (`obs_<hash>`).
 /// Active unresolved failure spans and recent messages are preserved verbatim.
+pub(crate) type Stage1MaskOutput = (Vec<Value>, usize, usize, BTreeMap<String, String>);
+type FrozenStage1Output = (Option<Vec<Value>>, usize, usize, BTreeMap<String, String>);
+
 pub(crate) fn stage1_mask_observations(
     policy: &Policy,
     history: &[Value],
     cut: usize,
-) -> Option<(Vec<Value>, usize, usize)> {
+) -> Option<Stage1MaskOutput> {
     let obs_store = policy.observation_store()?;
     let failures = policy.failure_tracker();
 
@@ -664,6 +667,7 @@ pub(crate) fn stage1_mask_observations(
     let mut masked = history.to_vec();
     let mut masked_count = 0usize;
     let mut bytes_saved = 0usize;
+    let mut masked_entries = BTreeMap::new();
 
     for (idx, row) in masked[..cut].iter_mut().enumerate() {
         if row["role"] != "tool" {
@@ -773,12 +777,48 @@ pub(crate) fn stage1_mask_observations(
 
         if replacement.len() < content.len() {
             bytes_saved += content.len() - replacement.len();
+            masked_entries.insert(idx.to_string(), replacement.clone());
             row["content"] = Value::String(replacement);
             masked_count += 1;
         }
     }
 
-    (masked_count > 0).then_some((masked, masked_count, bytes_saved))
+    (masked_count > 0).then_some((masked, masked_count, bytes_saved, masked_entries))
+}
+
+/// Replays a frozen Stage 1 checkpoint verbatim without consulting mutable live trackers
+/// (`FailureTracker` / AST re-parsing), keeping the masked prefix 100% byte-identical across turns.
+fn apply_frozen_stage1(
+    policy: &Policy,
+    history: &[Value],
+    cut: usize,
+    saved_record: &Value,
+) -> FrozenStage1Output {
+    if let Some(entries) = saved_record["maskedEntries"].as_object() {
+        let mut masked = history.to_vec();
+        let mut masked_count = 0usize;
+        let mut bytes_saved = 0usize;
+        let mut frozen = BTreeMap::new();
+        for (k, v) in entries {
+            if let (Ok(idx), Some(rep)) = (k.parse::<usize>(), v.as_str())
+                && idx < cut
+                && idx < masked.len()
+            {
+                let old_len = masked[idx]["content"].as_str().map_or(0, str::len);
+                bytes_saved = bytes_saved.saturating_add(old_len.saturating_sub(rep.len()));
+                masked[idx]["content"] = Value::String(rep.to_owned());
+                frozen.insert(k.clone(), rep.to_owned());
+                masked_count += 1;
+            }
+        }
+        if masked_count > 0 {
+            return (Some(masked), masked_count, bytes_saved, frozen);
+        }
+    }
+    // Legacy Stage 1 checkpoints saved before `maskedEntries` existed fall back to re-masking.
+    stage1_mask_observations(policy, history, cut)
+        .map(|(v, c, b, e)| (Some(v), c, b, e))
+        .unwrap_or((None, 0, 0, BTreeMap::new()))
 }
 
 pub(super) struct Plan {
@@ -789,6 +829,7 @@ pub(super) struct Plan {
     pub stage1_view: Option<Vec<Value>>,
     pub stage1_masked_count: usize,
     pub stage1_bytes_saved: usize,
+    pub stage1_masked_entries: BTreeMap<String, String>,
     resume_user: Option<usize>,
     facts: Value,
     working: Value,
@@ -831,7 +872,15 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
         }
         _ => (window_high, window_low),
     };
-    if stats.original < high_watermark {
+    // Hysteresis gate: once a checkpoint exists, keep reusing it whenever raw history is still
+    // above `low_watermark` so `bytes_per_thousand` calibration jitter never ping-pongs back to
+    // uncompacted history (#19 -> #20 -> #21), while still allowing raw-history recovery if the
+    // user switches to a much larger context window where raw history fits below `low_watermark`.
+    let has_checkpoint = turn
+        .messages
+        .iter()
+        .any(|row| row.get("contextCheckpoint").is_some_and(Value::is_object));
+    if stats.original < high_watermark && (!has_checkpoint || stats.original < low_watermark) {
         return None;
     }
 
@@ -900,24 +949,30 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
         let active_bytes = recap_overhead.saturating_add(saved_tail_bytes);
         // Stay strictly append-only on the existing checkpoint until active context hits high watermark again!
         if active_bytes < high_watermark {
-            let (stage1_view, stage1_masked_count, stage1_bytes_saved) =
+            let (stage1_view, stage1_masked_count, stage1_bytes_saved, stage1_masked_entries) =
                 if saved_record["stage"] == 1 {
-                    stage1_mask_observations(turn.policy, rows, saved_cut)
-                        .map(|(v, c, b)| (Some(v), c, b))
-                        .unwrap_or((None, 0, 0))
+                    apply_frozen_stage1(turn.policy, rows, saved_cut, &saved_record)
                 } else {
-                    (None, 0, 0)
+                    (None, 0, 0, BTreeMap::new())
                 };
             let delta_start = saved_record["deltaStart"]
                 .as_u64()
                 .map(|v| v as usize)
                 .unwrap_or(0)
                 .min(saved_cut);
-            let facts = ledger(&rows[delta_start..saved_cut]);
-            let working = enforce_working_set_budget(
-                ground_truth_ledger(turn.policy, &rows[..saved_cut]),
-                working_set_budget,
-            );
+            let facts = if saved_record["facts"].is_object() {
+                saved_record["facts"].clone()
+            } else {
+                ledger(&rows[delta_start..saved_cut])
+            };
+            let working = if saved_record["working"].is_object() {
+                saved_record["working"].clone()
+            } else {
+                enforce_working_set_budget(
+                    ground_truth_ledger(turn.policy, &rows[..saved_cut]),
+                    working_set_budget,
+                )
+            };
             let resume_user = if rows[saved_cut]["role"] == "user" {
                 None
             } else {
@@ -931,6 +986,7 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
                 stage1_view,
                 stage1_masked_count,
                 stage1_bytes_saved,
+                stage1_masked_entries,
                 resume_user,
                 facts,
                 working,
@@ -940,13 +996,11 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
         // High watermark reached again: perform one atomic batch compaction down to low watermark.
         let (cut, hash) = low_watermark_cut.or(fallback_cut)?;
         if turn.budget.retrying {
-            let (stage1_view, stage1_masked_count, stage1_bytes_saved) =
+            let (stage1_view, stage1_masked_count, stage1_bytes_saved, stage1_masked_entries) =
                 if saved_record["stage"] == 1 {
-                    stage1_mask_observations(turn.policy, rows, saved_cut)
-                        .map(|(v, c, b)| (Some(v), c, b))
-                        .unwrap_or((None, 0, 0))
+                    apply_frozen_stage1(turn.policy, rows, saved_cut, &saved_record)
                 } else {
-                    (None, 0, 0)
+                    (None, 0, 0, BTreeMap::new())
                 };
             return Some(Plan {
                 cut: saved_cut,
@@ -956,28 +1010,37 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
                 stage1_view,
                 stage1_masked_count,
                 stage1_bytes_saved,
+                stage1_masked_entries,
                 resume_user: if rows[saved_cut]["role"] == "user" {
                     None
                 } else {
                     rows[..saved_cut].iter().rposition(|row| row["role"] == "user")
                 },
-                facts: ledger(
-                    &rows[saved_record["deltaStart"]
-                        .as_u64()
-                        .map(|v| v as usize)
-                        .unwrap_or(0)
-                        .min(saved_cut)..saved_cut],
-                ),
-                working: enforce_working_set_budget(
-                    ground_truth_ledger(turn.policy, &rows[..saved_cut]),
-                    working_set_budget,
-                ),
+                facts: if saved_record["facts"].is_object() {
+                    saved_record["facts"].clone()
+                } else {
+                    ledger(
+                        &rows[saved_record["deltaStart"]
+                            .as_u64()
+                            .map(|v| v as usize)
+                            .unwrap_or(0)
+                            .min(saved_cut)..saved_cut],
+                    )
+                },
+                working: if saved_record["working"].is_object() {
+                    saved_record["working"].clone()
+                } else {
+                    enforce_working_set_budget(
+                        ground_truth_ledger(turn.policy, &rows[..saved_cut]),
+                        working_set_budget,
+                    )
+                },
                 previous,
             });
         }
         // Try Stage 1 Zero-LLM AST Skeleton Masking first on re-compaction too!
-        let (stage1_view, stage1_masked_count, stage1_bytes_saved) =
-            if let Some((masked_rows, masked_count, bytes_saved)) =
+        let (stage1_view, stage1_masked_count, stage1_bytes_saved, stage1_masked_entries) =
+            if let Some((masked_rows, masked_count, bytes_saved, masked_entries)) =
                 stage1_mask_observations(turn.policy, rows, cut)
             {
                 let after_stage1 = stats.original.saturating_sub(bytes_saved);
@@ -985,12 +1048,12 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
                     || (after_stage1 < high_watermark
                         && bytes_saved.saturating_mul(3) >= stats.original)
                 {
-                    (Some(masked_rows), masked_count, bytes_saved)
+                    (Some(masked_rows), masked_count, bytes_saved, masked_entries)
                 } else {
-                    (None, 0, 0)
+                    (None, 0, 0, BTreeMap::new())
                 }
             } else {
-                (None, 0, 0)
+                (None, 0, 0, BTreeMap::new())
             };
         // Delta-only facts: summarize ONLY `[saved_cut..cut]`, never rewrite earlier archived summaries!
         let delta_start = saved_cut.min(cut);
@@ -1012,6 +1075,7 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
             stage1_view,
             stage1_masked_count,
             stage1_bytes_saved,
+            stage1_masked_entries,
             resume_user,
             facts,
             working,
@@ -1033,18 +1097,18 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
 
     // Try Stage 1 Zero-LLM AST Skeleton Reversible Observation Masking FIRST!
     let stage1 = stage1_mask_observations(turn.policy, rows, cut);
-    let (stage1_view, stage1_masked_count, stage1_bytes_saved) =
-        if let Some((masked_rows, masked_count, bytes_saved)) = stage1 {
+    let (stage1_view, stage1_masked_count, stage1_bytes_saved, stage1_masked_entries) =
+        if let Some((masked_rows, masked_count, bytes_saved, masked_entries)) = stage1 {
             let after_stage1 = stats.original.saturating_sub(bytes_saved);
             if after_stage1 <= low_watermark
                 || (after_stage1 < high_watermark && bytes_saved.saturating_mul(3) >= stats.original)
             {
-                (Some(masked_rows), masked_count, bytes_saved)
+                (Some(masked_rows), masked_count, bytes_saved, masked_entries)
             } else {
-                (None, 0, 0)
+                (None, 0, 0, BTreeMap::new())
             }
         } else {
-            (None, 0, 0)
+            (None, 0, 0, BTreeMap::new())
         };
 
     let facts = ledger(&rows[..cut]);
@@ -1065,6 +1129,7 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
         stage1_view,
         stage1_masked_count,
         stage1_bytes_saved,
+        stage1_masked_entries,
         resume_user,
         facts,
         working,
@@ -1098,7 +1163,7 @@ fn merge_delta_anchor(previous: &Value, new_delta: Value) -> Value {
 impl Provider {
     pub(super) async fn summarize(&self, turn: &Turn<'_>, plan: &Plan) -> (Value, Usage) {
         let mut usage = Usage::default();
-        // Stage 1 succeeded with zero LLM calls: emit deterministic Stage 1 checkpoint!
+        // Stage 1 succeeded with zero LLM calls: emit deterministic frozen Stage 1 checkpoint!
         if plan.stage1_view.is_some() {
             return (
                 json!({
@@ -1107,6 +1172,7 @@ impl Provider {
                     "deltaStart": plan.prev_cut,
                     "maskedCount": plan.stage1_masked_count,
                     "bytesSaved": plan.stage1_bytes_saved,
+                    "maskedEntries": plan.stage1_masked_entries,
                     "summary": null
                 }),
                 usage,
@@ -1114,7 +1180,14 @@ impl Provider {
         }
         if self.history_summary == Some(false) {
             return (
-                json!({"fingerprint":plan.fingerprint,"stage":2,"deltaStart":plan.prev_cut,"summary":null}),
+                json!({
+                    "fingerprint": plan.fingerprint,
+                    "stage": 2,
+                    "deltaStart": plan.prev_cut,
+                    "working": plan.working,
+                    "facts": plan.facts,
+                    "summary": null
+                }),
                 usage,
             );
         }
@@ -1198,7 +1271,14 @@ impl Provider {
             }
         }
         (
-            json!({"fingerprint":plan.fingerprint,"stage":2,"deltaStart":plan.prev_cut,"summary":summary}),
+            json!({
+                "fingerprint": plan.fingerprint,
+                "stage": 2,
+                "deltaStart": plan.prev_cut,
+                "working": plan.working,
+                "facts": plan.facts,
+                "summary": summary
+            }),
             usage,
         )
     }
@@ -1249,5 +1329,48 @@ mod tests {
         // Newest modified file survives LRU eviction while oldest are evicted first
         let files = trimmed["modified_files"].as_array().unwrap();
         assert!(files.last().unwrap()["path"].as_str().unwrap().contains("mod_19"));
+    }
+
+    #[test]
+    fn frozen_stage1_checkpoint_replays_verbatim_even_after_failure_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let mut policy = Policy::capture(crate::tools::Mode::Agent, root.path(), &[]).unwrap();
+        let obs = std::sync::Arc::new(crate::runtime::ObservationStore::new_memory());
+        policy.enable_observation_store(obs);
+
+        let big_output = format!("handle=h1 exit_code=Some(1)\n{}", "error line\n".repeat(120));
+        let history = vec![
+            json!({"role": "user", "content": "test"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "toolCalls": [{"id": "s1", "name": "run_shell", "arguments": {"command": "cargo test"}}]
+            }),
+            json!({
+                "role": "tool",
+                "toolCallId": "s1",
+                "toolName": "run_shell",
+                "content": big_output,
+                "isError": false
+            }),
+        ];
+
+        // Create Stage 1 checkpoint while tool message 2 is NOT marked resolved.
+        let (masked1, count1, _, entries1) =
+            stage1_mask_observations(&policy, &history, history.len()).unwrap();
+        assert_eq!(count1, 1);
+        let saved_record = json!({
+            "stage": 1,
+            "maskedEntries": entries1
+        });
+
+        // Later in the turn, FailureTracker records and resolves a failure on index 2.
+        policy.record_failure("cargo test", "run_shell", "failed", 1, 2);
+        policy.resolve_failure("cargo test", "fixed", 5);
+
+        // Replaying the frozen Stage 1 checkpoint MUST produce byte-identical output!
+        let (masked2, count2, _, _) = apply_frozen_stage1(&policy, &history, history.len(), &saved_record);
+        assert_eq!(count2, 1);
+        assert_eq!(masked2.unwrap()[2]["content"], masked1[2]["content"]);
     }
 }
