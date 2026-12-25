@@ -5,7 +5,7 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Default)]
 struct Chunk {
@@ -24,9 +24,9 @@ struct Chunk {
 #[derive(Default)]
 pub(super) struct Rank {
     chunks: Vec<Chunk>,
-    postings: HashMap<String, BTreeMap<usize, usize>>,
-    symbols: HashMap<String, Vec<usize>>,
-    callers: HashMap<String, Vec<usize>>,
+    postings: BTreeMap<String, BTreeMap<usize, usize>>,
+    symbols: BTreeMap<String, Vec<usize>>,
+    callers: BTreeMap<String, Vec<usize>>,
     files: BTreeMap<String, Vec<usize>>,
     free: Vec<usize>,
     length: usize,
@@ -75,10 +75,13 @@ impl Rank {
         paths: &[String],
         embed: bool,
     ) -> Result<(BTreeMap<Key, String>, Vec<Key>)> {
+        let mut sorted_paths = paths.to_vec();
+        sorted_paths.sort();
+        sorted_paths.dedup();
         let r = self;
         let mut inputs = BTreeMap::new();
         let mut removed = Vec::new();
-        for path in paths {
+        for path in &sorted_paths {
             for index in r.files.remove(path).unwrap_or_default() {
                 let chunk = std::mem::take(&mut r.chunks[index]);
                 r.length -= chunk.len;
@@ -107,7 +110,7 @@ impl Rank {
                 r.free.push(index);
             }
         }
-        for path in paths {
+        for path in &sorted_paths {
             let Some(id) = w.cache.paths.get(path) else {
                 continue;
             };
@@ -126,7 +129,7 @@ impl Rank {
                 });
                 indices.push(idx);
                 ensure!(idx < 200000, "超过分块上限");
-                let mut counts = HashMap::new();
+                let mut counts = BTreeMap::new();
                 let mut len = 0;
                 tokens(body, |t| {
                     *counts.entry(t).or_insert(0) += 1;
@@ -339,10 +342,10 @@ impl Rank {
 
 pub fn graph(w: &Workspace, q: &str) -> Value {
     let mut rows = vec![];
-    let mut frontier = HashSet::from([q.to_owned()]);
-    let mut visited = HashSet::new();
+    let mut frontier = BTreeSet::from([q.to_owned()]);
+    let mut visited = BTreeSet::new();
     for depth in 0..3 {
-        let mut next = HashSet::new();
+        let mut next = BTreeSet::new();
         for (path, key) in &w.cache.paths {
             let s = &w.cache.docs[key].syntax;
             if q.is_empty() || q == path {

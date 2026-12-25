@@ -269,12 +269,9 @@ pub(crate) fn run_exec(
         _ => Mode::Ask,
     };
     let mut policy = Policy::capture(mode, cwd, &args.allow_read)?;
-    let session_id = if !history.id.is_empty() {
-        history.id.clone()
-    } else {
-        new_id()
-    };
-    policy.set_cache_session_id(session_id.clone());
+    let out_id = new_id();
+    let session_id = history.effective_cache_session_id(&out_id);
+    policy.set_cache_session_id(session_id);
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if matches!(mode, Mode::Agent) && !args.allow_edit.is_empty() {
@@ -378,19 +375,22 @@ pub(crate) fn run_exec(
 
     let step_state = Arc::new(Mutex::new(StepState::default()));
     let any_cache_cliff = Arc::new(AtomicBool::new(false));
+    let intercepted_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let loop_guard_tokens_saved = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let ext_state = step_state.clone();
     let ext_cliff = any_cache_cliff.clone();
+    let ext_intercepted = intercepted_calls.clone();
+    let ext_saved = loop_guard_tokens_saved.clone();
     let ext_model = model.to_owned();
-    policy.observe_extended(Arc::new(move |diag| {
-        if let ExtendedDiagnostic::Cache {
+    policy.observe_extended(Arc::new(move |diag| match diag {
+        ExtendedDiagnostic::Cache {
             step,
             hit_rate,
             previous_rate,
             cache_cliff,
             ttl_expired,
-        } = diag
-        {
+        } => {
             if cache_cliff {
                 ext_cliff.store(true, Ordering::Relaxed);
             }
@@ -413,6 +413,31 @@ pub(crate) fn run_exec(
                 }));
             }
         }
+        ExtendedDiagnostic::LoopGuard {
+            step,
+            call_id,
+            tool_name,
+            kind,
+            estimated_tokens_saved,
+            total_intercepted,
+            total_tokens_saved,
+        } => {
+            ext_intercepted.store(total_intercepted, Ordering::Relaxed);
+            ext_saved.store(total_tokens_saved, Ordering::Relaxed);
+            if json_mode {
+                let _ = record(json!({
+                    "type": "loop_guard",
+                    "step": step,
+                    "id": call_id,
+                    "name": tool_name,
+                    "kind": kind,
+                    "estimatedTokensSaved": estimated_tokens_saved,
+                    "totalIntercepted": total_intercepted,
+                    "totalTokensSaved": total_tokens_saved,
+                }));
+            }
+        }
+        _ => {}
     }));
 
     let obs_state = step_state.clone();
@@ -469,7 +494,6 @@ pub(crate) fn run_exec(
     history
         .messages
         .push(json!({"role": "user", "content": question}));
-    let out_id = new_id();
     let start = Instant::now();
     if json_mode {
         record(json!({
@@ -631,6 +655,8 @@ pub(crate) fn run_exec(
             "ephemeral": ephemeral,
             "appliedEdits": applied_edits.load(Ordering::Relaxed),
             "cacheCliff": any_cache_cliff.load(Ordering::Relaxed),
+            "interceptedCalls": intercepted_calls.load(Ordering::Relaxed),
+            "estimatedTokensSaved": loop_guard_tokens_saved.load(Ordering::Relaxed),
         }))?;
     } else {
         writeln!(out)?;

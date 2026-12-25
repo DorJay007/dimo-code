@@ -336,6 +336,7 @@ struct App {
     last_request_error: Option<RequestError>,
     last_turn_failed: Option<(&'static str, &'static str, bool)>,
     session: String,
+    cache_session_id: String,
     page: usize,
     streaming: bool,
     assistant_header: Option<usize>,
@@ -380,6 +381,7 @@ impl Default for App {
             last_request_error: None,
             last_turn_failed: None,
             session: String::new(),
+            cache_session_id: String::new(),
             page: 10,
             streaming: false,
             assistant_header: None,
@@ -463,6 +465,8 @@ impl App {
             ..Self::default()
         };
         self.session.clone_from(&history.id);
+        let cache_id = history.effective_cache_session_id(&new_id());
+        self.cache_session_id = cache_id;
         let mut calls = std::collections::HashMap::new();
         for message in &history.messages {
             if let Some(tools) = message["toolCalls"].as_array() {
@@ -603,6 +607,13 @@ impl App {
                     cache_cliff,
                     ttl_expired,
                 );
+            }
+            runtime::ExtendedDiagnostic::LoopGuard {
+                estimated_tokens_saved,
+                ..
+            } => {
+                self.telemetry
+                    .record_loop_guard_interception(estimated_tokens_saved);
             }
             _ => {}
         }
@@ -1813,6 +1824,9 @@ impl App {
         messages: &[Value],
     ) -> Result<Option<Vec<Value>>> {
         let (mut policy, mut system) = chat.prepare()?;
+        if !self.cache_session_id.is_empty() {
+            policy.set_cache_session_id(self.cache_session_id.clone());
+        }
 
         // Wire ExtendedDiagnostic observer (ShellGain / Cache) BEFORE enabling Shell
         let (ext_tx, ext_rx) = mpsc::channel::<runtime::ExtendedDiagnostic>();
@@ -2379,6 +2393,9 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
                 history.messages = messages;
                 if !chat.args.no_session {
                     let id = new_id();
+                    if history.cache_session_id.is_empty() {
+                        history.cache_session_id = app.cache_session_id.clone();
+                    }
                     match chat.store.save(&id, &history) {
                         Ok(()) => {
                             app.session.clone_from(&id);

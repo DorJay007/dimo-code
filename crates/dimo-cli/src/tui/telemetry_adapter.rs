@@ -284,6 +284,14 @@ impl TelemetryAdapter {
         }
     }
 
+    pub fn record_loop_guard_interception(&mut self, estimated_tokens_saved: u64) {
+        self.context_savings.dedup_hits = self.context_savings.dedup_hits.saturating_add(1);
+        self.context_savings.dedup_saved_bytes = self
+            .context_savings
+            .dedup_saved_bytes
+            .saturating_add(estimated_tokens_saved.saturating_mul(4));
+    }
+
     pub fn record_context_stats(&mut self, stats: ContextStats) {
         if stats.duplicates > self.context_savings.dedup_hits {
             let delta = stats.duplicates - self.context_savings.dedup_hits;

@@ -15,7 +15,20 @@ pub struct Store {
 #[derive(Default)]
 pub struct History {
     pub id: String,
+    pub cache_session_id: String,
     pub messages: Vec<Value>,
+}
+
+impl History {
+    pub fn effective_cache_session_id(&self, fallback_id: &str) -> String {
+        if !self.cache_session_id.is_empty() {
+            self.cache_session_id.clone()
+        } else if !self.id.is_empty() {
+            self.id.clone()
+        } else {
+            fallback_id.to_owned()
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -101,6 +114,7 @@ impl Store {
         let file = fs::File::open(self.dir.join(format!("{id}.jsonl")))?;
         let mut messages = vec![];
         let mut meta = false;
+        let mut cache_session_id = String::new();
         for line in BufReader::new(file).lines() {
             let line = line?;
             if line.trim().is_empty() {
@@ -116,6 +130,11 @@ impl Store {
                             && e["data"]["cwd"] == json!(self.cwd),
                         "会话与工作区不匹配"
                     );
+                    cache_session_id = e["data"]["cacheSessionId"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&id)
+                        .to_owned();
                     meta = true;
                 }
                 Some("message") => messages.push(e["data"].take()),
@@ -131,7 +150,11 @@ impl Store {
             }
         }
         ensure!(meta, "缺少会话元数据");
-        Ok(History { id, messages })
+        Ok(History {
+            id,
+            cache_session_id,
+            messages,
+        })
     }
     /// Publish a new branch only after the entire turn succeeded. Never append to the source.
     pub fn save(&self, id: &str, history: &History) -> Result<()> {
@@ -149,9 +172,15 @@ impl Store {
             parent = Some(entry);
             Ok(())
         };
+        let cache_id = history.effective_cache_session_id(id);
         append(
             "meta",
-            &json!({"sessionId":id,"cwd":self.cwd,"parentSessionId":(!history.id.is_empty()).then_some(&history.id)}),
+            &json!({
+                "sessionId": id,
+                "cacheSessionId": cache_id,
+                "cwd": self.cwd,
+                "parentSessionId": (!history.id.is_empty()).then_some(&history.id)
+            }),
         )?;
         for m in &history.messages {
             append("message", m)?;
@@ -175,6 +204,7 @@ fn summaries_skip_corrupt_sessions_and_keep_unicode() -> Result<()> {
         &id,
         &History {
             id: String::new(),
+            cache_session_id: String::new(),
             messages: vec![
                 json!({"role":"user","content":"优化\n文档🌱"}),
                 json!({"role":"assistant","content":"ok"}),
@@ -187,5 +217,19 @@ fn summaries_skip_corrupt_sessions_and_keep_unicode() -> Result<()> {
     assert_eq!(rows[0].title, "优化文档🌱");
     assert_eq!(rows[0].message_count, 2);
     assert_eq!(rows[0].id, id);
+
+    // Resumed branches must preserve the original cache_session_id and exact message order.
+    let loaded = store.load(&id)?;
+    assert_eq!(loaded.cache_session_id, id);
+    let branch_id = new_id();
+    let mut branched = loaded;
+    branched
+        .messages
+        .push(json!({"role":"user","content":"follow-up"}));
+    store.save(&branch_id, &branched)?;
+    let reloaded = store.load(&branch_id)?;
+    assert_eq!(reloaded.id, branch_id);
+    assert_eq!(reloaded.cache_session_id, id);
+    assert_eq!(reloaded.messages, branched.messages);
     Ok(())
 }

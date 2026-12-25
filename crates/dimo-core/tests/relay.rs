@@ -837,3 +837,476 @@ async fn edit_failure_diagnostics_convergence_and_post_edit_syntax_hook() {
     assert_eq!(res4["applied"], true);
     assert!(res4["syntaxDiagnostics"].is_null());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn watermark_batch_compaction_preserves_prefix_stability_and_working_memory() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 3000, "input_tokens_details": {"cached_tokens": 2500}, "output_tokens": 40},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // Build a 22-turn long session with ~2.4 KiB distinct read pages on a 16k-token window
+    // (~36 KiB byte budget -> 75% high watermark ≈ 27 KiB, 40% low watermark ≈ 14.4 KiB).
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut big = String::from("pub fn primary_entry() -> i32 {\n    let x = 1;\n    x\n}\n");
+    for i in 1..=260 {
+        big.push_str(&format!(
+            "pub fn helper_line_{i:03}() -> i32 {{ let pad = \"segment_{i:03}_abcdefghijklmnopqrstuvwxyz\"; {i} }}\n"
+        ));
+    }
+    std::fs::write(root.path().join("big.rs"), &big).unwrap();
+
+    let mut replies = Vec::new();
+    // Turn 1: read first slice
+    replies.push(call(
+        "r-01",
+        "read",
+        json!({"path": "big.rs", "offset": 1, "limit": 24}),
+    ));
+    // Turn 2: propose an edit to big.rs (must be preserved in working_memory after compaction!)
+    replies.push(call(
+        "e-01",
+        "propose_edits",
+        json!({"changes": [{"path": "big.rs", "old_str": "    let x = 1;", "new_str": "    let x = 99;"}]}),
+    ));
+    // Turns 3..21: 19 distinct read ranges to push past 75% high watermark and verify post-compaction stability!
+    for step in 2..=20 {
+        let offset = (step - 1) * 12 + 1;
+        replies.push(call(
+            &format!("r-{step:02}"),
+            "read",
+            json!({"path": "big.rs", "offset": offset, "limit": 24}),
+        ));
+    }
+    // Turn 22: done
+    replies.push(COMPLETE.to_owned());
+
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}"),
+        "historySummary": false
+    }))
+    .unwrap();
+    let paths = vec!["big.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({
+        "role": "user",
+        "content": "Constraint: MUST keep primary_entry signature stable and never touch helper_line_200."
+    })];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 16_000,
+        policy: &policy,
+        max_turns: 30,
+        model: "gpt-6.3-astra",
+        system: "minimal system",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 22);
+
+    let parsed: Vec<Value> = raw
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    let first_key = parsed[0]["prompt_cache_key"].clone();
+    let first_tools = serde_json::to_vec(&parsed[0]["tools"]).unwrap();
+
+    // Count exact prefix breaks across all 21 transitions (round i -> round i+1).
+    let mut prefix_breaks = Vec::new();
+    for idx in 1..parsed.len() {
+        assert_eq!(parsed[idx]["prompt_cache_key"], first_key);
+        assert_eq!(
+            serde_json::to_vec(&parsed[idx]["tools"]).unwrap(),
+            first_tools
+        );
+        let prev = serde_json::to_vec(&parsed[idx - 1]["input"]).unwrap();
+        let next = serde_json::to_vec(&parsed[idx]["input"]).unwrap();
+        let mut expected_prefix = prev[..prev.len() - 1].to_vec();
+        expected_prefix.push(b',');
+        if !next.starts_with(&expected_prefix) {
+            prefix_breaks.push(idx);
+        }
+    }
+
+    // Must trigger batch compaction at high watermark (at least 1 break, far fewer than sliding trim's 10+ breaks),
+    // with zero consecutive breaks (proving post-compaction rounds stay strictly append-only!).
+    assert!(
+        !prefix_breaks.is_empty() && prefix_breaks.len() <= 3,
+        "expected 1..=3 batch watermark compactions across 22 turns, got breaks at {:?}",
+        prefix_breaks
+    );
+    for pair in prefix_breaks.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= 3,
+            "consecutive compaction/cacheCliff detected at rounds {:?}!",
+            pair
+        );
+    }
+
+    // Verify structured working memory in the first compacted request preserves:
+    // modified_files (big.rs), user_constraints, and symbol_anchors!
+    let compacted_idx = prefix_breaks[0];
+    assert!(
+        raw[compacted_idx].len() < raw[compacted_idx - 1].len(),
+        "batch compaction must shrink active payload from high to low watermark: {} -> {}",
+        raw[compacted_idx - 1].len(),
+        raw[compacted_idx].len()
+    );
+    let compacted_str = String::from_utf8_lossy(&raw[compacted_idx]);
+    assert!(
+        compacted_str.contains("working_memory")
+            && compacted_str.contains("big.rs")
+            && compacted_str.contains("MUST keep primary_entry signature stable")
+            && compacted_str.contains("primary_entry"),
+        "compacted recap missing structured working memory fields:\n{}",
+        &compacted_str[..compacted_str.len().min(2000)]
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn loop_guard_dedups_unchanged_reads_allows_post_edit_reads_and_breaks_failing_shell_loops() {
+    use dimo_core::{runtime::ExtendedDiagnostic, tools::ProposalDecision};
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut big = String::from("pub fn marker() -> i32 { 1 }\n");
+    for i in 0..40 {
+        big.push_str(&format!("pub fn pad_{i}() -> i32 {{ {i} }}\n"));
+    }
+    std::fs::write(root.path().join("big.rs"), &big).unwrap();
+
+    // Turn 1: read big.rs -> full body (~1.5 KiB)
+    // Turn 2: read big.rs AGAIN (unchanged) -> intercepted by LoopGuard (compact dedup receipt!)
+    // Turn 3: codebase_search("marker") -> full search
+    // Turn 4: codebase_search("marker") AGAIN (unchanged) -> intercepted by LoopGuard!
+    // Turn 5: propose_edits(big.rs) -> modifies big.rs (invalidates read/search fingerprints)
+    // Turn 6: read big.rs -> NOT intercepted, returns updated body with `999`!
+    // Turn 7: run_shell("exit 1") -> fails #1
+    // Turn 8: run_shell("exit 1") -> fails #2
+    // Turn 9: run_shell("exit 1") -> intercepted by LoopGuard (failing_command_loop)!
+    // Turn 10: done
+    let replies = vec![
+        call("r1", "read", json!({"path": "big.rs"})),
+        call("r2", "read", json!({"path": "big.rs"})),
+        call("s1", "codebase_search", json!({"query": "marker"})),
+        call("s2", "codebase_search", json!({"query": "marker"})),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "big.rs", "old_str": "pub fn marker() -> i32 { 1 }", "new_str": "pub fn marker() -> i32 { 999 }"}]}),
+        ),
+        call("r3", "read", json!({"path": "big.rs"})),
+        call("sh1", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        call("sh2", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        call("sh3", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        COMPLETE.to_owned(),
+    ];
+
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let paths = vec!["big.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    policy.require_approval(|_, tx| {
+        let _ = tx.send(true);
+        Ok(())
+    });
+    let loop_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = loop_events.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::LoopGuard { kind, .. } = diag {
+            sink.lock().unwrap().push(kind.to_owned());
+        }
+    }));
+    policy.enable_shell().unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role": "user", "content": "edit big.rs and check"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 15,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 10);
+
+    // Every single turn across dedup, edits, and loop-breaker MUST remain byte-exact append-only!
+    assert_strict_append_only_prefix(&raw);
+
+    let last_output = |req_bytes: &[u8]| -> String {
+        let val: Value = serde_json::from_slice(req_bytes).unwrap();
+        val["input"].as_array().unwrap().last().unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // r2 was deduplicated with unchanged receipt pointing to r1
+    let r2_out: Value = serde_json::from_str(&last_output(&raw[2])).unwrap();
+    assert_eq!(r2_out["deduplicated"], true);
+    assert_eq!(r2_out["unchanged"], true);
+    assert_eq!(r2_out["previousCallId"], "r1");
+
+    // s2 was deduplicated by loop breaker
+    let s2_out: Value = serde_json::from_str(&last_output(&raw[4])).unwrap();
+    assert_eq!(s2_out["loopBreaker"], true);
+    assert_eq!(s2_out["deduplicated"], true);
+    assert_eq!(s2_out["previousCallId"], "s1");
+
+    // r3 AFTER propose_edits returned the fresh edited file body (not deduplicated!)
+    let r3_out = last_output(&raw[6]);
+    assert!(r3_out.contains("pub fn marker() -> i32 { 999 }"));
+
+    // sh3 (3rd consecutive identical failing shell) was intercepted by loop breaker!
+    let sh3_out: Value = serde_json::from_str(&last_output(&raw[9])).unwrap();
+    assert_eq!(sh3_out["loopBreaker"], true);
+    assert_eq!(sh3_out["intercepted"], true);
+    assert_eq!(sh3_out["consecutiveFailures"], 3);
+
+    assert_eq!(
+        *loop_events.lock().unwrap(),
+        vec!["redundant_read", "redundant_search", "failing_command_loop"]
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn ace_incremental_sync_after_edit_and_byte_deterministic_repo_map() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("lib.rs"),
+        "pub fn existing_fn(v: i32) -> i32 {\n    v + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("calc.go"),
+        "package main\nfunc ComputeGo(x int) int { return x * 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("util.py"),
+        "def compute_py(x):\n    return x + 10\n",
+    )
+    .unwrap();
+
+    // Round 1: read_file(lib.rs) + repo_map()
+    // Round 2: propose_edits(lib.rs) adding `pub fn fresh_ace_symbol(n: i32) -> i32`
+    // Round 3: repo_map() + file_outline(lib.rs) + codebase-retrieval("fresh_ace_symbol")
+    // Round 4: done
+    let batch1 = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type":"function_call","call_id":"r1","name":"read_file","arguments":json!({"path":"lib.rs"}).to_string()},
+                    {"type":"function_call","call_id":"m1","name":"repo_map","arguments":json!({}).to_string()}
+                ]
+            }
+        })
+    );
+    let edit = call(
+        "e1",
+        "propose_edits",
+        json!({"changes": [{"path": "lib.rs", "old_str": "pub fn existing_fn(v: i32) -> i32 {\n    v + 1\n}", "new_str": "pub fn existing_fn(v: i32) -> i32 {\n    v + 1\n}\npub fn fresh_ace_symbol(n: i32) -> i32 {\n    n * 3\n}"}]}),
+    );
+    let batch3 = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type":"function_call","call_id":"m2","name":"repo_map","arguments":json!({}).to_string()},
+                    {"type":"function_call","call_id":"o2","name":"file_outline","arguments":json!({"path":"lib.rs"}).to_string()},
+                    {"type":"function_call","call_id":"q2","name":"codebase-retrieval","arguments":json!({"information_request":"fresh_ace_symbol"}).to_string()}
+                ]
+            }
+        })
+    );
+
+    let (addr, server) = spawn_raw_mock_responses(vec![batch1, edit, batch3, COMPLETE.to_owned()]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.configure_retrieval(true, true, home.path()).unwrap();
+    policy.enable_project_files().unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role": "user", "content": "add fresh_ace_symbol to lib.rs"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 4);
+    assert_strict_append_only_prefix(&raw);
+
+    // Round 4 sees the outputs of m2 (repo_map), o2 (file_outline), and q2 (codebase-retrieval):
+    // ALL THREE must immediately reflect `fresh_ace_symbol` after propose_edits!
+    let req4: Value = serde_json::from_slice(&raw[3]).unwrap();
+    let inputs = req4["input"].as_array().unwrap();
+    let output_for = |id: &str| -> String {
+        inputs
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == id)
+            .unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let map_after = output_for("m2");
+    assert!(
+        map_after.contains("fresh_ace_symbol"),
+        "repo_map did not incrementally refresh after propose_edits:\n{map_after}"
+    );
+    assert!(output_for("o2").contains("fresh_ace_symbol"));
+    assert!(output_for("q2").contains("fresh_ace_symbol"));
+
+    // Byte-for-byte determinism check: a brand-new Policy/ACE index on the exact same files
+    // must produce the EXACT same serialized repo_map JSON!
+    let home2 = tempfile::tempdir().unwrap();
+    let mut policy2 = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy2.configure_retrieval(true, true, home2.path()).unwrap();
+    policy2.enable_project_files().unwrap();
+    let (addr2, server2) = spawn_raw_mock_responses(vec![
+        call("m-det", "repo_map", json!({"focus": ["lib.rs"]})),
+        COMPLETE.to_owned(),
+    ]);
+    let provider2: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr2}")
+    }))
+    .unwrap();
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy2,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider2, turn2, |_| Ok(())).await.unwrap();
+    let raw2 = server2.join().unwrap();
+    let req2: Value = serde_json::from_slice(&raw2[1]).unwrap();
+    let map_fresh = req2["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["call_id"] == "m-det" && item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert_eq!(map_after, map_fresh, "repo_map must be 100% byte-deterministic across fresh index builds");
+}
