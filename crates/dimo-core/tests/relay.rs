@@ -3480,3 +3480,167 @@ async fn resume_project_and_shell_session_recovers_smoothly_and_keeps_allow_read
     // Ensure history variable is used cleanly (suppress unused_mut if unchanged).
     history.clear();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn compaction_drops_to_low_watermark_reports_real_savings_and_suppresses_rebuild_cache_cliff() {
+    use dimo_core::runtime::ExtendedDiagnostic;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    // Create 4 medium files (~9 KiB each, under 24 KiB file-read ingress threshold so they accumulate
+    // across turns and cross a 9_000-token (36 KiB) soft cap inside a 128k window!).
+    for idx in 1..=4 {
+        let mut src = format!("pub fn module_fn_{idx}(x: usize) -> usize {{\n");
+        for line in 0..160 {
+            src.push_str(&format!("    let v_{line} = x + {line}; // module {idx} filler line\n"));
+        }
+        src.push_str("    x\n}\n");
+        std::fs::write(root.path().join(format!("m{idx}.rs")), src).unwrap();
+    }
+
+    let make_call = |id: &str, path: &str, inp: u64, cached: u64| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": inp,
+                        "input_tokens_details": {"cached_tokens": cached},
+                        "output_tokens": 25
+                    },
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": id,
+                        "name": "read_file",
+                        "arguments": json!({"path": path}).to_string()
+                    }]
+                }
+            })
+        )
+    };
+    let done_frame = |inp: u64, cached: u64| {
+        format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":"compaction verified"}),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": inp,
+                        "input_tokens_details": {"cached_tokens": cached},
+                        "output_tokens": 30
+                    },
+                    "output": [{"type":"message","content":[{"type":"output_text","text":"compaction verified"}]}]
+                }
+            })
+        )
+    };
+
+    // Turn 1..4 accumulate 4 reads (~36 KiB+), Turn 5 compacts (historySummary=false -> Stage 2
+    // deterministic checkpoint) and sends 0% cached post-compaction rebuild -> must NOT emit cache_cliff!
+    let (addr, server) = spawn_raw_transport_server(vec![
+        MockTransportAction::HttpStatus(200, make_call("c1", "m1.rs", 2_000, 0)),
+        MockTransportAction::HttpStatus(200, make_call("c2", "m2.rs", 5_000, 4_200)),
+        MockTransportAction::HttpStatus(200, make_call("c3", "m3.rs", 8_000, 7_200)),
+        MockTransportAction::HttpStatus(200, make_call("c4", "m4.rs", 11_000, 9_900)),
+        // Turn 5: right after compaction, cached_tokens drops to 0 (intentional rebuild!)
+        MockTransportAction::HttpStatus(200, done_frame(5_000, 0)),
+    ]);
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "SECRET",
+        "baseUrl": format!("http://{addr}"),
+        "historySummary": false
+    }))
+    .unwrap();
+
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.configure_retrieval(true, true, home.path()).unwrap();
+    policy.enable_project_files().unwrap();
+    policy.set_context_soft_cap(Some(9_000)); // 36 KiB soft cap inside 128k window
+    policy.set_freeze_tools(true);
+
+    let cache_cliffs = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
+    let cliff_sink = cache_cliffs.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::Cache {
+            step, cache_cliff, ..
+        } = diag
+        {
+            cliff_sink.lock().unwrap().push((step, cache_cliff));
+        }
+    }));
+
+    let context_diags = Arc::new(Mutex::new(Vec::<(usize, usize, bool, usize)>::new()));
+    let ctx_sink = context_diags.clone();
+    let msgs = vec![json!({"role": "user", "content": "Inspect m1..m4"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run_observed(
+        &provider,
+        turn,
+        |_| Ok(()),
+        Some(Arc::new(move |diag| {
+            if let Detail::Context {
+                request_bytes,
+                original_bytes,
+                compacted,
+                memory_rows,
+                ..
+            } = diag.detail
+            {
+                ctx_sink
+                    .lock()
+                    .unwrap()
+                    .push((request_bytes, original_bytes, compacted, memory_rows));
+            }
+        })),
+    )
+    .await
+    .unwrap();
+
+    let raw_reqs = server.join().unwrap();
+    assert_eq!(raw_reqs.len(), 5);
+
+    // 1. Compaction occurred and shrank the active request significantly below the 36 KiB soft cap!
+    let compacted_diag = context_diags
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .find(|&(_, _, compacted, _)| compacted)
+        .expect("compaction must trigger when crossing 36 KiB soft cap");
+    assert!(
+        compacted_diag.1 > compacted_diag.0 + 10_000,
+        "pre-compaction original_bytes ({}) must reflect real savings over request_bytes ({})",
+        compacted_diag.1,
+        compacted_diag.0
+    );
+    assert!(
+        compacted_diag.0 < 36_000 * 65 / 100,
+        "post-compaction request_bytes ({}) must drop well below 36 KiB high watermark (not hover at 99%!)",
+        compacted_diag.0
+    );
+
+    // 2. Intentional post-compaction 0% cache rebuild MUST NOT fire cache_cliff=true!
+    let cliffs = cache_cliffs.lock().unwrap();
+    assert!(
+        cliffs.iter().all(|&(_, cliff)| !cliff),
+        "intentional post-compaction rebuild must not emit cache_cliff=true: {cliffs:?}"
+    );
+}

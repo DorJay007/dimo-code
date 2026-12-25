@@ -70,6 +70,12 @@ struct Args {
     /// 模型上下文窗口（Token），用于估算请求和工具结果预算
     #[arg(long)]
     context_window: Option<usize>,
+    /// 活跃上下文软上限（Token，默认按窗口自适应：128k→64k、200k+→100k）
+    #[arg(long)]
+    context_soft_cap: Option<usize>,
+    /// 上下文预算预设（balanced 自适应 | lean 48k 紧凑模式）
+    #[arg(long, value_parser = ["balanced", "lean"])]
+    context_profile: Option<String>,
     /// 从授权文件加载项目规则、技能目录和记忆
     #[arg(long, requires = "allow_read")]
     workspace_context: bool,

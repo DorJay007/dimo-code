@@ -120,6 +120,7 @@ pub(super) struct TurnUsageRecord {
     pub usage: Usage,
     pub cache_hit_pct: Option<u64>,
     pub cliff: Option<CacheCliff>,
+    pub compaction_rebuild: bool,
 }
 
 /// Adapter slot for Codex Wave 1 RTK Shell output noise-reduction stats.
@@ -153,9 +154,12 @@ impl ShellCompressionStats {
 pub(super) struct ContextSavingsStats {
     pub dedup_hits: usize,
     pub dedup_saved_bytes: u64,
+    pub ingress_distilled_count: usize,
+    pub ingress_saved_bytes: u64,
     pub compacted_events: usize,
     pub peak_memory_rows: usize,
     pub compaction_saved_bytes: u64,
+    last_compacted_rows: usize,
     last_duplicates: usize,
     last_request_bytes: usize,
     last_original_bytes: usize,
@@ -168,6 +172,7 @@ pub(super) struct TelemetryAdapter {
     pub context_savings: ContextSavingsStats,
     seen_shell_handles: HashSet<String>,
     last_main_cache_pct: Option<u64>,
+    pending_compaction_rebuild: bool,
 }
 
 impl TelemetryAdapter {
@@ -203,26 +208,29 @@ impl TelemetryAdapter {
         };
 
         let mut cliff = None;
-        if !is_summary
-            && let Some(curr) = cache_hit_pct
-        {
-            if let Some(prev) = self.last_main_cache_pct
-                && prev > 40
-                && curr < 10
-            {
-                let severity = if curr == 0 || prev.saturating_sub(curr) >= 50 {
-                    CliffSeverity::Red
-                } else {
-                    CliffSeverity::Amber
-                };
-                cliff = Some(CacheCliff {
-                    prev_pct: prev,
-                    curr_pct: curr,
-                    severity,
-                    ttl_expired: false,
-                });
+        let mut compaction_rebuild = false;
+        if !is_summary {
+            compaction_rebuild = std::mem::take(&mut self.pending_compaction_rebuild);
+            if let Some(curr) = cache_hit_pct {
+                if !compaction_rebuild
+                    && let Some(prev) = self.last_main_cache_pct
+                    && prev > 40
+                    && curr < 10
+                {
+                    let severity = if curr == 0 || prev.saturating_sub(curr) >= 50 {
+                        CliffSeverity::Red
+                    } else {
+                        CliffSeverity::Amber
+                    };
+                    cliff = Some(CacheCliff {
+                        prev_pct: prev,
+                        curr_pct: curr,
+                        severity,
+                        ttl_expired: false,
+                    });
+                }
+                self.last_main_cache_pct = Some(curr);
             }
-            self.last_main_cache_pct = Some(curr);
         }
 
         let index = self.turns.len() + 1;
@@ -234,7 +242,24 @@ impl TelemetryAdapter {
             usage,
             cache_hit_pct,
             cliff,
+            compaction_rebuild,
         });
+    }
+
+    pub fn mark_compaction_rebuild(&mut self) {
+        self.pending_compaction_rebuild = true;
+    }
+
+    pub fn record_ingress_distillation(&mut self, raw_bytes: u64, distilled_bytes: u64) {
+        let saved = raw_bytes.saturating_sub(distilled_bytes);
+        if saved == 0 {
+            return;
+        }
+        self.context_savings.ingress_distilled_count += 1;
+        self.context_savings.ingress_saved_bytes = self
+            .context_savings
+            .ingress_saved_bytes
+            .saturating_add(saved);
     }
 
     pub fn record_context_diag(
@@ -254,26 +279,33 @@ impl TelemetryAdapter {
         self.context_savings.last_duplicates = duplicates;
 
         if duplicates > 0 && !is_duplicate_report {
+            let delta = duplicates.saturating_sub(self.context_savings.dedup_hits);
             self.context_savings.dedup_hits = self.context_savings.dedup_hits.max(duplicates);
             if !compacted && reduced > 0 {
                 self.context_savings.dedup_saved_bytes =
                     self.context_savings.dedup_saved_bytes.saturating_add(reduced);
-            } else if reduced == 0 {
+            } else if delta > 0 {
                 // Conservative fallback estimate when dimo-core deduped before original_bytes delta.
                 self.context_savings.dedup_saved_bytes = self
                     .context_savings
                     .dedup_saved_bytes
-                    .saturating_add((duplicates as u64).saturating_mul(1200));
+                    .saturating_add((delta as u64).saturating_mul(1200));
             }
         }
 
         if compacted || memory_rows > 0 {
             self.context_savings.peak_memory_rows =
                 self.context_savings.peak_memory_rows.max(memory_rows);
-            if !is_duplicate_report {
-                if compacted {
-                    self.context_savings.compacted_events += 1;
-                }
+            // Count a compaction event ONLY when a genuinely new checkpoint cut occurs
+            // (never re-count when subsequent turns reuse the same checkpoint boundary!).
+            let is_new_cut = compacted
+                && !is_duplicate_report
+                && (memory_rows > self.context_savings.last_compacted_rows
+                    || self.context_savings.compacted_events == 0);
+            if is_new_cut {
+                self.context_savings.compacted_events += 1;
+                self.context_savings.last_compacted_rows = memory_rows;
+                self.pending_compaction_rebuild = true;
                 if reduced > 0 {
                     self.context_savings.compaction_saved_bytes = self
                         .context_savings
@@ -330,7 +362,7 @@ impl TelemetryAdapter {
             if rec.cache_hit_pct.is_none() {
                 rec.cache_hit_pct = curr_pct;
             }
-            if cache_cliff || ttl_expired {
+            if (cache_cliff || ttl_expired) && (!rec.compaction_rebuild || ttl_expired) {
                 let curr = curr_pct.or(rec.cache_hit_pct).unwrap_or(0);
                 let prev = prev_pct.unwrap_or(100);
                 let severity = if curr == 0 || prev.saturating_sub(curr) >= 50 || ttl_expired {
@@ -412,7 +444,11 @@ impl TelemetryAdapter {
         }
 
         let dedup_tokens = bytes_to_tokens(self.context_savings.dedup_saved_bytes);
-        let compaction_tokens = bytes_to_tokens(self.context_savings.compaction_saved_bytes);
+        let compaction_tokens = bytes_to_tokens(
+            self.context_savings
+                .compaction_saved_bytes
+                .saturating_add(self.context_savings.ingress_saved_bytes),
+        );
         let shell_tokens = self.shell.saved_tokens_est;
 
         let total_saved = cached_tokens
@@ -523,19 +559,32 @@ impl TelemetryAdapter {
                 },
             ),
             (
-                "历史摘要压缩    ",
+                "历史摘要与蒸馏  ",
                 g.compaction_saved,
                 if self.context_savings.compacted_events > 0
                     || self.context_savings.peak_memory_rows > 0
+                    || self.context_savings.ingress_distilled_count > 0
                 {
-                    format!(
-                        "压缩 {} 次 · 摘要 {} 条 · 约省 {} tokens",
-                        self.context_savings.compacted_events,
-                        self.context_savings.peak_memory_rows,
-                        format_compact(g.compaction_saved)
-                    )
+                    let mut parts = Vec::new();
+                    if self.context_savings.compacted_events > 0
+                        || self.context_savings.peak_memory_rows > 0
+                    {
+                        parts.push(format!(
+                            "压缩 {} 次 · 摘要 {} 条",
+                            self.context_savings.compacted_events,
+                            self.context_savings.peak_memory_rows
+                        ));
+                    }
+                    if self.context_savings.ingress_distilled_count > 0 {
+                        parts.push(format!(
+                            "入口蒸馏 {} 次",
+                            self.context_savings.ingress_distilled_count
+                        ));
+                    }
+                    parts.push(format!("约省 {} tokens", format_compact(g.compaction_saved)));
+                    parts.join(" · ")
                 } else {
-                    "尚未触发上下文压缩".to_owned()
+                    "尚未触发上下文压缩或入口蒸馏".to_owned()
                 },
             ),
             (
@@ -722,6 +771,8 @@ impl TelemetryAdapter {
                         ),
                         style,
                     );
+                } else if rec.compaction_rebuild {
+                    line.add("  ↻ 压缩后重建", muted);
                 }
                 feed.push_rich(line);
 
@@ -744,14 +795,18 @@ impl TelemetryAdapter {
                     rec.cache_hit_pct
                         .map(|p| format!("{p}%"))
                         .unwrap_or_else(|| "n/a".to_owned()),
-                    rec.cliff
-                        .map(|c| format!(
+                    if let Some(c) = rec.cliff {
+                        format!(
                             " [CACHE CLIFF {}%->{}%{}]",
                             c.prev_pct,
                             c.curr_pct,
                             if c.ttl_expired { " TTL_EXPIRED" } else { "" }
-                        ))
-                        .unwrap_or_default()
+                        )
+                    } else if rec.compaction_rebuild {
+                        " [COMPACTION_REBUILD]".to_owned()
+                    } else {
+                        String::new()
+                    }
                 ));
             }
 
@@ -1074,5 +1129,99 @@ mod tests {
         let from_cfg = AuxModelInfo::from_config(&cfg, &cfg.providers[0]).unwrap();
         assert_eq!(from_cfg.provider.as_deref(), Some("openai"));
         assert_eq!(from_cfg.model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn post_compaction_rebuild_is_not_flagged_as_cache_cliff_and_checkpoint_reuse_not_recounted() {
+        let mut tel = TelemetryAdapter::default();
+
+        // Turn 15: warm cache (89%)
+        tel.record_usage(
+            15,
+            false,
+            "gpt-6.3-astra",
+            Usage {
+                input_tokens: 41_700,
+                cached_tokens: 37_300,
+                cache_reported: true,
+                output_tokens: 300,
+                ..Default::default()
+            },
+        );
+        // Active compaction cuts 36 rows, shrinking 208 KB -> 80 KB (128 KB saved = 32k tokens)
+        tel.record_usage(
+            16,
+            true,
+            "gpt-6.3-astra",
+            Usage {
+                input_tokens: 1_700,
+                cached_tokens: 0,
+                cache_reported: true,
+                output_tokens: 400,
+                ..Default::default()
+            },
+        );
+        tel.record_context_diag(80_000, 208_000, 0, true, 36);
+
+        // Turn 18: immediately after compaction -> 0% cache is expected rebuild, NOT red cliff!
+        tel.record_usage(
+            17,
+            false,
+            "gpt-6.3-astra",
+            Usage {
+                input_tokens: 24_000,
+                cached_tokens: 0,
+                cache_reported: true,
+                output_tokens: 200,
+                ..Default::default()
+            },
+        );
+        // Core diagnostic must not turn expected compaction rebuild into a red cliff either
+        tel.record_cache_diagnostic(17, Some(0.0), Some(0.89), false, false);
+        assert!(tel.turns[2].compaction_rebuild);
+        assert!(tel.turns[2].cliff.is_none());
+        assert_eq!(tel.cliff_count(), 0);
+
+        // Next 6 turns reuse the exact same checkpoint (memory_rows == 36) -> must NOT recount!
+        for step in 18..24 {
+            tel.record_context_diag(80_000 + step * 1000, 208_000 + step * 1000, 0, true, 36);
+            tel.record_usage(
+                step as u32,
+                false,
+                "gpt-6.3-astra",
+                Usage {
+                    input_tokens: 25_000 + (step as u64) * 500,
+                    cached_tokens: 22_000 + (step as u64) * 400,
+                    cache_reported: true,
+                    output_tokens: 200,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(tel.context_savings.compacted_events, 1);
+        assert_eq!(tel.context_savings.peak_memory_rows, 36);
+        assert_eq!(tel.context_savings.compaction_saved_bytes, 128_000);
+
+        // Ingress distillation adds to savings cleanly
+        tel.record_ingress_distillation(92_000, 4_000);
+        let gain = tel.gain_summary(Usage::default());
+        assert_eq!(gain.compaction_saved, (128_000 + 88_000) / 4);
+
+        // Genuine unexpected cache drop on a normal turn (without compaction) MUST still trigger red cliff!
+        tel.record_usage(
+            25,
+            false,
+            "gpt-6.3-astra",
+            Usage {
+                input_tokens: 40_000,
+                cached_tokens: 0,
+                cache_reported: true,
+                output_tokens: 150,
+                ..Default::default()
+            },
+        );
+        let real_cliff = tel.turns.last().unwrap().cliff.expect("real unexpected drop must alert");
+        assert_eq!(real_cliff.severity, CliffSeverity::Red);
+        assert_eq!(tel.cliff_count(), 1);
     }
 }

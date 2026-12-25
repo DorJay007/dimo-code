@@ -180,7 +180,7 @@ fn distill_build_or_test(obs_id: &str, raw: &str, compressed: &str) -> String {
         "obs_id": obs_id,
         "rawBytes": raw.len(),
         "rawLines": raw.lines().count(),
-        "hint": "Call read_observation(id, offset, limit) for lossless full output."
+        "hint": "Call read_observation(id, offset/line_range, limit, pattern) for lossless full output."
     });
     if let Some(summary) = exit_summary {
         payload["summary"] = json!(summary);
@@ -252,7 +252,7 @@ fn distill_json(obs_id: &str, raw: &str, parsed: &Value) -> String {
         "rawBytes": raw.len(),
         "rawLines": raw.lines().count(),
         "schemaOverview": schema_overview,
-        "hint": "Call read_observation(id, offset, limit) for lossless full output."
+        "hint": "Call read_observation(id, offset/line_range, limit, pattern) for lossless full output."
     })
     .to_string()
 }
@@ -287,7 +287,7 @@ fn distill_code_or_log(obs_id: &str, target: &str, raw: &str) -> String {
         "rawLines": lines.len(),
         "head": head,
         "tail": tail,
-        "hint": "Call read_observation(id, offset, limit) for lossless full output."
+        "hint": "Call read_observation(id, offset/line_range, limit, pattern) for lossless full output."
     });
     if !symbols.is_empty() {
         payload["astSkeleton"] = json!(symbols);
@@ -344,23 +344,48 @@ pub(crate) fn distill_sync(
         };
     }
 
-    // Tier 2: Archive 100% lossless original to ObservationStore, emit deterministic high-SNR digest
+    // Tier 2: Archive 100% lossless original to ObservationStore, emit deterministic high-SNR digest.
+    // For read_file JSON envelopes (`{"offset":..., "total_bytes":..., "text": "..."}`), unwrap
+    // the multiline source text before archiving so read_observation(line_range, pattern) slices
+    // real source lines instead of a single escaped JSON line.
     let target = extract_target(args);
+    let parsed_json = serde_json::from_str::<Value>(&working).ok();
+    let file_envelope_text = if matches!(tool_name, "read" | "read_file")
+        && let Some(ref parsed) = parsed_json
+        && parsed["total_bytes"].is_u64()
+        && let Some(text) = parsed["text"].as_str()
+    {
+        Some(text)
+    } else {
+        None
+    };
+    let archive_body = file_envelope_text.unwrap_or(raw);
     let obs_id = store.put(
-        raw,
+        archive_body,
         ObservationMeta {
             tool: tool_name.to_owned(),
             target: target.clone(),
             version: None,
-            bytes: raw_bytes,
-            lines: raw.lines().count(),
+            bytes: archive_body.len(),
+            lines: archive_body.lines().count(),
         },
     );
 
-    let distilled = if looks_like_build_or_test(tool_name, &working) {
+    let distilled = if let (Some(text), Some(parsed)) = (file_envelope_text, parsed_json.as_ref()) {
+        let mut digest: Value =
+            serde_json::from_str(&distill_code_or_log(&obs_id, &target, text))
+                .unwrap_or_else(|_| json!({"distilled": true, "obs_id": obs_id}));
+        digest["offset"] = parsed["offset"].clone();
+        digest["total_bytes"] = parsed["total_bytes"].clone();
+        digest["next_offset"] = parsed["next_offset"].clone();
+        if parsed["anchors"] == true {
+            digest["anchors"] = json!(true);
+        }
+        digest.to_string()
+    } else if looks_like_build_or_test(tool_name, &working) {
         distill_build_or_test(&obs_id, raw, &working)
-    } else if let Ok(parsed) = serde_json::from_str::<Value>(&working) {
-        distill_json(&obs_id, raw, &parsed)
+    } else if let Some(ref parsed) = parsed_json {
+        distill_json(&obs_id, raw, parsed)
     } else {
         distill_code_or_log(&obs_id, &target, &working)
     };
@@ -459,7 +484,7 @@ pub(crate) async fn distill_tier3_aux(
             "obs_id": obs_id,
             "rawBytes": outcome.raw_bytes,
             "auxSummary": distilled_text.trim(),
-            "hint": "Call read_observation(id, offset, limit) for lossless full output."
+            "hint": "Call read_observation(id, offset/line_range, limit, pattern) for lossless full output."
         })
         .to_string();
         if payload.len() < outcome.distilled_bytes {
@@ -565,5 +590,41 @@ mod tests {
         assert!(log_out.distilled_bytes < big_log.len() / 3);
         assert!(log_out.content.contains("step=1 "));
         assert!(log_out.content.contains("step=300 "));
+
+        // 4. Huge read_file JSON envelope (like #16's 92KB read_file) -> unwraps multiline source
+        //    into ObservationStore + emits AST skeleton so read_observation(line_range, pattern) works!
+        let mut big_rs = String::from("pub struct CacheManager { pub limit: usize }\n");
+        for i in 1..=900 {
+            big_rs.push_str(&format!(
+                "pub fn helper_{i}(x: usize) -> usize {{ x + {i} }} // padding {}\n",
+                "k".repeat(40)
+            ));
+        }
+        let read_file_json = json!({
+            "offset": 0,
+            "total_bytes": big_rs.len(),
+            "next_offset": Value::Null,
+            "anchors": true,
+            "text": big_rs
+        })
+        .to_string();
+        assert!(read_file_json.len() > cfg.file_read_threshold_bytes);
+        let rf_out = distill_sync(
+            &store,
+            "read_file",
+            &json!({"path": "src/cache_manager.rs", "anchors": true}),
+            &read_file_json,
+            cfg,
+        );
+        assert_eq!(rf_out.tier, 2);
+        assert!(rf_out.distilled_bytes < rf_out.raw_bytes / 10);
+        assert!(rf_out.content.contains("astSkeleton"));
+        assert!(rf_out.content.contains("CacheManager"));
+        let rf_obs_id = rf_out.obs_id.as_deref().expect("read_file obs_id");
+        let sliced = store
+            .read_filtered(rf_obs_id, 1, 50, Some((450, 455)), Some("helper_452"))
+            .unwrap();
+        assert_eq!(sliced["matchedLines"], 1);
+        assert!(sliced["text"].as_str().unwrap().contains("helper_452"));
     }
 }
