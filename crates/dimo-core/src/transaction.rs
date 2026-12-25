@@ -62,10 +62,23 @@ enum FileOp {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EditValidationFailure {
     pub path: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closest_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_lines: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
     pub suggestion: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub convergence_hint: Option<String>,
     #[serde(skip)]
     source: Option<anyhow::Error>,
 }
@@ -78,12 +91,47 @@ impl EditValidationFailure {
                 .take(256)
                 .collect(),
             reason: reason.into(),
+            kind: None,
+            closest_line: None,
+            match_count: None,
+            match_lines: None,
+            snippet: None,
             suggestion: "文件未写入。请先 read_file（或 read）核对最新内容、唯一原文和行锚点，再重试失败的分块。",
+            convergence_hint: None,
             source: None,
         }
     }
+    pub(crate) fn with_convergence_hint(&self, hint: String) -> Value {
+        let mut val = serde_json::to_value(self).unwrap_or_else(|_| json!({"reason": self.reason}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("convergenceHint".into(), Value::String(hint));
+        }
+        val
+    }
+    fn version_drift(path: &str, current: &str) -> Self {
+        let mut failure = Self::new(path, "授权文件已变化");
+        failure.kind = Some("version_drift");
+        let lines: Vec<&str> = current.lines().collect();
+        failure.closest_line = Some(1);
+        failure.snippet = edit::format_anchor_snippet(&lines, 0, 2);
+        failure.suggestion = "文件未写入。目标文件版本已变化，请先 read_file（或 read）读取最新行号#哈希后再提交最小差量编辑。";
+        failure
+    }
     fn apply(path: &str, error: anyhow::Error) -> Self {
         let mut failure = Self::new(path, "编辑参数无效");
+        if let Some(detail) = error.downcast_ref::<edit::EditError>() {
+            failure.reason = detail.reason.clone();
+            failure.kind = Some(detail.kind);
+            failure.closest_line = detail.closest_line;
+            failure.match_count = detail.match_count;
+            failure.match_lines = detail.match_lines.clone();
+            failure.snippet = detail.snippet.clone();
+            if let Some(suggestion) = detail.suggestion {
+                failure.suggestion = suggestion;
+            }
+            failure.source = Some(error);
+            return failure;
+        }
         let reason = error.to_string();
         if matches!(
             reason.as_str(),
@@ -331,10 +379,19 @@ impl Proposal {
         for change in &journal.changes {
             ensure!(
                 versions[&change.path] == digest(change.before.as_bytes()),
-                EditValidationFailure::new(&change.path, "授权文件已变化")
+                EditValidationFailure::version_drift(&change.path, &change.before)
             );
         }
         Ok(Self { root, journal })
+    }
+
+    pub(crate) fn modified_files(&self) -> Vec<(String, String)> {
+        self.journal
+            .changes
+            .iter()
+            .filter(|change| !change.deleted)
+            .map(|change| (change.path.clone(), change.after.clone()))
+            .collect()
     }
 
     pub fn review(&self, home: &Path, approval: Option<&str>) -> Result<Value> {

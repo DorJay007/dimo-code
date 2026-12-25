@@ -126,6 +126,13 @@ impl Policy {
             .iter()
             .rposition(|row| row["role"] == "user")
             .unwrap_or(0);
+        if let Ok(guard) = self.frozen_engrams.lock()
+            && let Some((frozen_start, frozen_refs)) = guard.as_ref()
+            && *frozen_start == start
+        {
+            policy.references = frozen_refs.clone();
+            return Ok(policy);
+        }
         let current = &rows[start..];
         let prompt = current
             .first()
@@ -167,7 +174,11 @@ impl Policy {
             }
             output
         }).await?;
-        policy.references = (!data.is_empty()).then(|| Arc::from(data));
+        let computed = (!data.is_empty()).then(|| Arc::from(data));
+        if let Ok(mut guard) = self.frozen_engrams.lock() {
+            *guard = Some((start, computed.clone()));
+        }
+        policy.references = computed;
         Ok(policy)
     }
     pub fn workspace_context(&self) -> String {

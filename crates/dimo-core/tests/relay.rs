@@ -444,3 +444,396 @@ fn ordinary_arguments_count_utf8_bytes() {
         assert_eq!(Call::parse("id", "read", &args).is_ok(), size <= 8192);
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn spawn_raw_mock_responses(
+    replies: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Vec<Vec<u8>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut raw_requests = Vec::new();
+        listener.set_nonblocking(true).unwrap();
+        for body in replies {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing request");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse().unwrap();
+                }
+            }
+            let mut req = vec![0u8; size];
+            reader.read_exact(&mut req).unwrap();
+            raw_requests.push(req);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+        raw_requests
+    });
+    (address, server)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_strict_append_only_prefix(raw_requests: &[Vec<u8>]) {
+    assert!(raw_requests.len() >= 4, "expected at least 4 rounds");
+    let parsed: Vec<Value> = raw_requests
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect();
+    let first = &parsed[0];
+    let first_key = first["prompt_cache_key"].as_str().unwrap();
+    assert_eq!(first_key.len(), 64);
+    let first_tools = serde_json::to_vec(&first["tools"]).unwrap();
+
+    for idx in 1..parsed.len() {
+        // Request bytes must strictly grow after every tool round (never shrink on edit!).
+        assert!(
+            raw_requests[idx].len() > raw_requests[idx - 1].len(),
+            "requestBytes shrank or stalled at round {}: {} -> {}",
+            idx + 1,
+            raw_requests[idx - 1].len(),
+            raw_requests[idx].len()
+        );
+        assert_eq!(parsed[idx]["prompt_cache_key"], first["prompt_cache_key"]);
+        assert_eq!(
+            serde_json::to_vec(&parsed[idx]["tools"]).unwrap(),
+            first_tools
+        );
+        // Byte-level prefix check on serialized `input` array:
+        // Prev serialized `input` is `[a,b,c]`; next must start with `[a,b,c,` byte-for-byte!
+        let prev_input = serde_json::to_vec(&parsed[idx - 1]["input"]).unwrap();
+        let next_input = serde_json::to_vec(&parsed[idx]["input"]).unwrap();
+        assert_eq!(prev_input.last(), Some(&b']'));
+        let mut expected_prefix = prev_input[..prev_input.len() - 1].to_vec();
+        expected_prefix.push(b',');
+        assert!(
+            next_input.starts_with(&expected_prefix),
+            "round {} input JSON prefix diverged from round {}!\nprev: {}\nnext: {}",
+            idx + 1,
+            idx,
+            String::from_utf8_lossy(&prev_input),
+            String::from_utf8_lossy(&next_input),
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn multi_turn_read_edit_loop_keeps_byte_exact_append_only_prefix() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 2000, "input_tokens_details": {"cached_tokens": 1800}, "output_tokens": 40},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // 1. Test explicit --allow-read / --allow-edit mode across 5 turns:
+    //    read -> propose_edits -> read -> propose_edits -> done
+    let replies = vec![
+        call("r1", "read", json!({"path": "lib.rs"})),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 1 }", "new_str": "fn step() -> i32 { 2 }"}]}),
+        ),
+        call("r2", "read", json!({"path": "lib.rs"})),
+        call(
+            "e2",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 2 }", "new_str": "fn step() -> i32 { 3 }"}]}),
+        ),
+        COMPLETE.to_owned(),
+    ];
+    let (addr1, server1) = spawn_raw_mock_responses(replies);
+    let root1 = tempfile::tempdir().unwrap();
+    let home1 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root1.path().join("lib.rs"),
+        "pub fn header() {}\npub fn step() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let provider1: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr1}")
+    }))
+    .unwrap();
+    let paths = vec!["lib.rs".to_owned()];
+    let mut policy1 = Policy::capture(Mode::Agent, root1.path(), &paths).unwrap();
+    policy1.enable_edit_proposals(&paths).unwrap();
+    let h1 = home1.path().to_path_buf();
+    policy1.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h1)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h1, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+    let msgs = vec![json!({"role":"user","content":"update lib.rs twice"})];
+    let turn1 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy1,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "minimal system prompt",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    runtime::run(&provider1, turn1, |_| Ok(())).await.unwrap();
+    let raw1 = server1.join().unwrap();
+    assert_eq!(raw1.len(), 5);
+    assert_strict_append_only_prefix(&raw1);
+    assert_eq!(
+        std::fs::read_to_string(root1.path().join("lib.rs")).unwrap(),
+        "pub fn header() {}\npub fn step() -> i32 { 3 }\n"
+    );
+
+    // 2. Test project_edits mode across 5 turns:
+    //    read_file -> propose_edits -> read_file -> propose_edits -> done
+    let replies2 = vec![
+        call("r1", "read_file", json!({"path": "lib.rs"})),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 1 }", "new_str": "fn step() -> i32 { 2 }"}]}),
+        ),
+        call("r2", "read_file", json!({"path": "lib.rs"})),
+        call(
+            "e2",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "fn step() -> i32 { 2 }", "new_str": "fn step() -> i32 { 3 }"}]}),
+        ),
+        COMPLETE.to_owned(),
+    ];
+    let (addr2, server2) = spawn_raw_mock_responses(replies2);
+    let root2 = tempfile::tempdir().unwrap();
+    let home2 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root2.path().join("lib.rs"),
+        "pub fn header() {}\npub fn step() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let provider2: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr2}")
+    }))
+    .unwrap();
+    let mut policy2 = Policy::capture(Mode::Agent, root2.path(), &[]).unwrap();
+    policy2.configure_retrieval(true, true, home2.path()).unwrap();
+    policy2.enable_project_files().unwrap();
+    let h2 = home2.path().to_path_buf();
+    policy2.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h2)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h2, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+    let turn2 = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy2,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "minimal system prompt",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    runtime::run(&provider2, turn2, |_| Ok(())).await.unwrap();
+    let raw2 = server2.join().unwrap();
+    assert_eq!(raw2.len(), 5);
+    assert_strict_append_only_prefix(&raw2);
+    // Distinct sessions must not collide on the same prompt_cache_key bucket.
+    let key1 = serde_json::from_slice::<Value>(&raw1[0]).unwrap()["prompt_cache_key"].clone();
+    let key2 = serde_json::from_slice::<Value>(&raw2[0]).unwrap()["prompt_cache_key"].clone();
+    assert_ne!(key1, key2);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn edit_failure_diagnostics_convergence_and_post_edit_syntax_hook() {
+    use dimo_core::tools::ProposalDecision;
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // Round 1: whitespace mismatch on large payload -> returns whitespace_mismatch + closestLine + snippet + convergenceHint
+    // Round 2: ambiguous match -> returns ambiguous_match + matchCount + matchLines + consecutive convergenceHint
+    // Round 3: valid exact edit introducing a Rust syntax error -> applied + syntaxDiagnostics in receipt!
+    // Round 4: valid fix edit -> applied + NO syntaxDiagnostics!
+    // Round 5: done!
+    let large_pad = "x".repeat(2200);
+    let replies = vec![
+        call(
+            "bad-ws",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "  pub   fn  compute(x: i32) -> i32 {", "new_str": format!("pub fn compute(x: i32) -> i32 {{ // {large_pad}")}]}),
+        ),
+        call(
+            "bad-ambig",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "    let v = 1;", "new_str": "    let v = 2;"}]}),
+        ),
+        call(
+            "broken-syntax",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "pub fn compute(x: i32) -> i32 {\n    let v = 1;\n    x + v\n}", "new_str": "pub fn compute(x: i32) -> i32 {\n    let v = ;\n    x + v\n}"}]}),
+        ),
+        call(
+            "fix-syntax",
+            "propose_edits",
+            json!({"changes": [{"path": "lib.rs", "old_str": "    let v = ;", "new_str": "    let v = 42;"}]}),
+        ),
+        COMPLETE.to_owned(),
+    ];
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("lib.rs"),
+        "pub fn helper() -> i32 {\n    let v = 1;\n    v\n}\npub fn compute(x: i32) -> i32 {\n    let v = 1;\n    x + v\n}\n",
+    )
+    .unwrap();
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let paths = vec!["lib.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role":"user","content":"update compute"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 5);
+    // Strict append-only MUST hold even across recoverable edit failures!
+    assert_strict_append_only_prefix(&raw);
+
+    let req2: Value = serde_json::from_slice(&raw[1]).unwrap();
+    let err1_text = req2["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let err1: Value = serde_json::from_str(err1_text).unwrap();
+    assert_eq!(err1["error"]["kind"], "whitespace_mismatch");
+    assert_eq!(err1["error"]["closestLine"], 5);
+    assert!(err1["error"]["snippet"].as_str().unwrap().contains("5#"));
+    assert!(
+        err1["error"]["convergenceHint"]
+            .as_str()
+            .unwrap()
+            .contains("full-file")
+    );
+
+    let req3: Value = serde_json::from_slice(&raw[2]).unwrap();
+    let err2_text = req3["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let err2: Value = serde_json::from_str(err2_text).unwrap();
+    assert_eq!(err2["error"]["kind"], "ambiguous_match");
+    assert_eq!(err2["error"]["matchCount"], 2);
+    assert_eq!(err2["error"]["matchLines"], json!([2, 6]));
+    assert!(
+        err2["error"]["convergenceHint"]
+            .as_str()
+            .unwrap()
+            .contains("consecutive")
+    );
+
+    // Round 4 sees syntaxDiagnostics from round 3's broken edit (zero shell!)
+    let req4: Value = serde_json::from_slice(&raw[3]).unwrap();
+    let res3_text = req4["input"].as_array().unwrap().last().unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let res3: Value = serde_json::from_str(res3_text).unwrap();
+    assert_eq!(res3["applied"], true);
+    assert!(
+        res3["syntaxDiagnostics"]
+            .as_array()
+            .is_some_and(|diags| !diags.is_empty() && diags[0]["path"] == "lib.rs")
+    );
+
+    // Round 5 sees clean receipt after round 4 fixed the syntax error!
+    let req5: Value = serde_json::from_slice(&raw[4]).unwrap();
+    let res4_text = req5["input"].as_array().unwrap().last().unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let res4: Value = serde_json::from_str(res4_text).unwrap();
+    assert_eq!(res4["applied"], true);
+    assert!(res4["syntaxDiagnostics"].is_null());
+}

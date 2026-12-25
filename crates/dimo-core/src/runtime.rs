@@ -432,8 +432,28 @@ async fn run_active(
                         return Err(error);
                     }
                     corrections += 1;
+                    let arg_bytes: usize = calls
+                        .iter()
+                        .map(|call| call.arguments.to_string().len())
+                        .sum();
+                    let convergence_hint = match (corrections >= 2, arg_bytes >= 2048) {
+                        (true, true) => Some(
+                            "Multiple edit failures on a large payload detected. Do NOT rewrite the whole file; use the reported closestLine/snippet line#hash anchors (or targeted read with offset/limit) to submit only the minimal failing hunk.".to_owned(),
+                        ),
+                        (true, false) => Some(
+                            "Multiple consecutive edit failures detected. Stop retrying the same block; use the reported closestLine/snippet line#hash anchors (or read the target line range) and submit a minimal anchored delta edit.".to_owned(),
+                        ),
+                        (false, true) => Some(
+                            "Edit failed on a large replacement block. Avoid full-file rewrites; narrow down to the minimal changed hunk using line#hash anchors.".to_owned(),
+                        ),
+                        (false, false) => None,
+                    };
+                    let error_payload = match convergence_hint {
+                        Some(hint) => failure.with_convergence_hint(hint),
+                        None => serde_json::to_value(failure)?,
+                    };
                     for call in &calls {
-                        let content=json!({"type":"tool_result","toolCallId":call.id,"toolName":call.name,"isError":true,"recoverable":true,"applied":false,"error":failure}).to_string();
+                        let content = json!({"type":"tool_result","toolCallId":call.id,"toolName":call.name,"isError":true,"recoverable":true,"applied":false,"error":error_payload}).to_string();
                         emit(Event::Tool(call, false))?;
                         report(Detail::ToolState {
                             call_id: call.id.clone(),
@@ -456,32 +476,53 @@ async fn run_active(
                 messages.push(json!({"role":"assistant","content":format!("[Edit chunk at step {step} staged locally, not applied. Continue with disjoint original anchors or finalize via propose_edits with stage:false and changes:[] for review.]"),"stagedLocally":true}));
                 continue;
             };
-            messages.retain(|message| message["stagedLocally"] != true);
             if !policy.has_proposal_handler() {
+                messages.retain(|message| message["stagedLocally"] != true);
                 emit(Event::Proposal(proposal))?;
                 messages.push(json!({"role":"assistant","content":text}));
                 return Ok(messages);
             }
             staged = crate::transaction::Staging::default();
             corrections = 0;
+            let modified_files = proposal.modified_files();
+            for call in &calls {
+                emit(Event::Tool(call, false))?;
+            }
             match policy.review_proposal(proposal).await? {
                 crate::tools::ProposalDecision::Applied { receipt } => {
                     applied_edits += 1;
-                    if !policy.project_edits() {
+                    if policy.project_edits() {
+                        policy.record_self_edit_revisions(&messages).await?;
+                    } else {
                         policy.refresh_editable_snapshots()?;
-                        messages.retain(|message| {
-                            !(message["role"] == "tool"
-                                && (message["snapshotScope"]["path"].is_string()
-                                    || message["snapshotScope"]["snapshots"].is_object()))
-                                && !message["toolCalls"].as_array().is_some_and(|prior| {
-                                    prior.iter().any(|c| {
-                                        matches!(
-                                            c["name"].as_str(),
-                                            Some("read" | "view" | "grep-search" | "codebase_search")
-                                        )
-                                    })
-                                })
-                        });
+                    }
+                    let syntax_diagnostics =
+                        crate::tools::post_edit::check_syntax_batch(&modified_files);
+                    let modified_paths: Vec<String> = modified_files
+                        .iter()
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    let check_diagnostics =
+                        crate::tools::post_edit::run_checks(&policy, &modified_paths).await;
+                    let mut notice = "Changes applied atomically to disk. Re-read any modified file before editing it again. Continue remaining edits/verification or provide your final summary.".to_owned();
+                    if !syntax_diagnostics.is_empty() || !check_diagnostics.is_empty() {
+                        notice.push_str(" WARNING: post-edit checks detected syntax/compile issues below; fix them before finishing.");
+                    }
+                    let mut payload = json!({
+                        "applied": true,
+                        "receipt": receipt,
+                        "notice": notice
+                    });
+                    if !syntax_diagnostics.is_empty() {
+                        payload["syntaxDiagnostics"] = json!(syntax_diagnostics);
+                    }
+                    if !check_diagnostics.is_empty() {
+                        payload["checkDiagnostics"] = json!(check_diagnostics);
+                    }
+                    let content = payload.to_string();
+                    for call in &calls {
+                        emit(Event::Tool(call, true))?;
+                        emit(Event::ToolResult(call, &content))?;
                     }
                     if step == turn.max_turns {
                         let final_text = if text.is_empty() {
@@ -489,6 +530,7 @@ async fn run_active(
                         } else {
                             format!("{text}\n\n已完成文件写入：{receipt}")
                         };
+                        messages.retain(|message| message["stagedLocally"] != true);
                         messages.push(json!({"role":"assistant","content":final_text}));
                         return Ok(messages);
                     }
@@ -499,12 +541,6 @@ async fn run_active(
                         }
                     });
                     messages.push(assistant);
-                    let content = json!({
-                        "applied": true,
-                        "receipt": receipt,
-                        "notice": "Changes applied atomically to disk. Re-read any modified file before editing it again. Continue remaining edits/verification or provide your final summary."
-                    })
-                    .to_string();
                     for call in &calls {
                         let scope = policy.scope(call)?;
                         messages.push(json!({
@@ -522,12 +558,22 @@ async fn run_active(
                     reason,
                     continue_turn,
                 } => {
+                    let content = json!({
+                        "applied": false,
+                        "error": reason
+                    })
+                    .to_string();
+                    for call in &calls {
+                        emit(Event::Tool(call, true))?;
+                        emit(Event::ToolResult(call, &content))?;
+                    }
                     if !continue_turn || step == turn.max_turns {
                         let summary = if text.is_empty() {
                             format!("[本地审批结果] {reason}")
                         } else {
                             format!("{text}\n[本地审批结果] {reason}")
                         };
+                        messages.retain(|message| message["stagedLocally"] != true);
                         messages.push(json!({
                             "role": "assistant",
                             "content": summary,
@@ -542,11 +588,6 @@ async fn run_active(
                         }
                     });
                     messages.push(assistant);
-                    let content = json!({
-                        "applied": false,
-                        "error": reason
-                    })
-                    .to_string();
                     for call in &calls {
                         let scope = policy.scope(call)?;
                         messages.push(json!({
@@ -649,7 +690,7 @@ impl Provider {
         for (i, m) in t.messages.iter().enumerate() {
             if let Some((id, name, scope)) = pending.pop_front() {
                 ensure!(
-                    m["snapshotScope"] == scope,
+                    t.policy.scope_matches(&scope, &m["snapshotScope"]),
                     "历史工具需重新授权相同文件集和内容版本；旧版工具会话请新建会话"
                 );
                 ensure!(
@@ -792,7 +833,13 @@ impl Provider {
         let (endpoint, auth) = match self.protocol {
             OpenaiResponses => {
                 if cache_enabled && !body.contains_key("prompt_cache_key") {
-                    let prefix = json!([self.id, t.model, t.system, body.get("tools")]);
+                    let prefix = json!([
+                        t.policy.cache_session_id(),
+                        self.id,
+                        t.model,
+                        t.system,
+                        body.get("tools")
+                    ]);
                     let hash = Sha256::digest(serde_json::to_vec(&prefix)?);
                     body.insert("prompt_cache_key".into(), json!(format!("{hash:x}")));
                 }

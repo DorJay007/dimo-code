@@ -11,6 +11,7 @@ mod context;
 mod egress;
 pub mod engine;
 mod inspect;
+pub mod post_edit;
 mod retrieval;
 mod scheduler;
 pub mod shell;
@@ -93,6 +94,12 @@ impl Mode {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TurnProjectRevisions {
+    pub accepted_prior: std::collections::HashSet<String>,
+    pub expected_live: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Policy {
     archive: Option<Arc<archive::Archive>>,
@@ -101,6 +108,8 @@ pub struct Policy {
     mode: Mode,
     files: Arc<BTreeMap<String, String>>,
     versions: Arc<BTreeMap<String, String>>,
+    authorized_versions: Arc<BTreeMap<String, Vec<String>>>,
+    authorized_snapshots: Arc<Vec<BTreeMap<String, String>>>,
     editable: BTreeMap<String, String>,
     revoked: tokio::sync::watch::Sender<bool>,
     approval: Option<Arc<Approval>>,
@@ -110,8 +119,12 @@ pub struct Policy {
     project: Option<Arc<engine::Worker>>,
     project_files: bool,
     references: Option<Arc<str>>,
+    frozen_engrams: Arc<std::sync::Mutex<Option<(usize, Option<Arc<str>>)>>>,
     shell: Option<Arc<shell::Session>>,
+    post_edit_checks: post_edit::PostEditCheckConfig,
     diagnostics: Option<crate::runtime::ExtendedObserver>,
+    cache_session_id: Arc<str>,
+    pub(crate) turn_project_revisions: Arc<std::sync::Mutex<TurnProjectRevisions>>,
     pub(crate) cache_sample: Arc<std::sync::Mutex<Option<crate::runtime::CacheSample>>>,
 }
 impl Policy {
@@ -155,14 +168,21 @@ impl Policy {
         for path in paths {
             files.insert(path.clone(), snapshot(root, path)?);
         }
-        let versions = files
+        let versions: BTreeMap<String, String> = files
             .iter()
             .map(|(path, text)| (path.clone(), format!("{:x}", Sha256::digest(text))))
             .collect();
+        let authorized_versions: BTreeMap<String, Vec<String>> = versions
+            .iter()
+            .map(|(path, version)| (path.clone(), vec![version.clone()]))
+            .collect();
+        let authorized_snapshots = vec![versions.clone()];
         Ok(Self {
             archive: None,
             engrams: Default::default(),
             versions: Arc::new(versions),
+            authorized_versions: Arc::new(authorized_versions),
+            authorized_snapshots: Arc::new(authorized_snapshots),
             editable: BTreeMap::new(),
             revoked: tokio::sync::watch::channel(false).0,
             approval: None,
@@ -174,11 +194,76 @@ impl Policy {
             mode,
             files: Arc::new(files),
             references: None,
+            frozen_engrams: Default::default(),
             shell: None,
+            post_edit_checks: Default::default(),
             diagnostics: None,
+            cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
+            turn_project_revisions: Default::default(),
             cache_sample: Default::default(),
             root: root.to_owned(),
         })
+    }
+
+    pub fn set_cache_session_id(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        if !id.trim().is_empty() {
+            self.cache_session_id = Arc::from(id);
+        }
+    }
+
+    pub(crate) fn cache_session_id(&self) -> &str {
+        &self.cache_session_id
+    }
+
+    pub(crate) fn scope_matches(&self, expected: &Value, stored: &Value) -> bool {
+        if stored == expected {
+            return true;
+        }
+        if let (Some(path), Some(version)) =
+            (stored["path"].as_str(), stored["version"].as_str())
+            && expected["path"].as_str() == Some(path)
+        {
+            return self
+                .authorized_versions
+                .get(path)
+                .is_some_and(|versions| versions.iter().any(|known| known == version));
+        }
+        if let Some(stored_map) = stored["snapshots"].as_object()
+            && expected["snapshots"].is_object()
+        {
+            return self.authorized_snapshots.iter().any(|snapshot| {
+                snapshot.len() == stored_map.len()
+                    && snapshot
+                        .iter()
+                        .all(|(k, v)| stored_map.get(k).and_then(Value::as_str) == Some(v.as_str()))
+            });
+        }
+        false
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn record_self_edit_revisions(&self, messages: &[Value]) -> Result<()> {
+        let Some(worker) = self.project.as_ref() else {
+            return Ok(());
+        };
+        let (_, revision) = worker.submit(None, Vec::new()).await?;
+        if let Ok(mut guard) = self.turn_project_revisions.lock() {
+            for message in messages {
+                if message["role"] == "tool"
+                    && message["snapshotScope"]["localProject"].is_string()
+                    && let Some(prior) = message["projectRevision"].as_str()
+                {
+                    guard.accepted_prior.insert(prior.to_owned());
+                }
+            }
+            if let Some(previous) = guard.expected_live.take() {
+                guard.accepted_prior.insert(previous);
+            }
+            guard.accepted_prior.insert(revision.project.clone());
+            guard.expected_live = Some(revision.project);
+        }
+        Ok(())
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn on_proposal(
@@ -226,16 +311,27 @@ impl Policy {
         }
         let mut files = (*self.files).clone();
         let mut versions = (*self.versions).clone();
+        let mut authorized_versions = (*self.authorized_versions).clone();
+        let mut authorized_snapshots = (*self.authorized_snapshots).clone();
         let paths: Vec<String> = self.editable.keys().cloned().collect();
         for path in paths {
             let text = snapshot(&self.root, &path)?;
             let version = format!("{:x}", Sha256::digest(&text));
             files.insert(path.clone(), text);
             versions.insert(path.clone(), version.clone());
+            let entry = authorized_versions.entry(path.clone()).or_default();
+            if !entry.contains(&version) {
+                entry.push(version.clone());
+            }
             self.editable.insert(path, version);
+        }
+        if !authorized_snapshots.contains(&versions) {
+            authorized_snapshots.push(versions.clone());
         }
         self.files = Arc::new(files);
         self.versions = Arc::new(versions);
+        self.authorized_versions = Arc::new(authorized_versions);
+        self.authorized_snapshots = Arc::new(authorized_snapshots);
         if self.index.is_some() {
             self.index = Some(Default::default());
         }

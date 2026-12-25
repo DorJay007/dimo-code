@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod exec;
 mod tui;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -82,6 +83,8 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// 原生无头非交互模式：跳过 TUI/PTY 直接执行任务（支持 --json 与 --ephemeral）
+    Exec(exec::ExecArgs),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[command(about = "离线文件事务：预览编辑计划，按摘要批准，撤销或恢复")]
     Txn {
@@ -234,17 +237,25 @@ impl Chat<'_> {
         Ok((policy, system))
     }
 
-    fn context_window(&self) -> usize {
-        self.args
-            .context_window
-            .or_else(|| self.provider.model_context_windows.get(self.model).copied())
-            .or(self.provider.context_window)
-            .or(self.cfg.context_window)
-            .unwrap_or_else(|| match self.model.to_ascii_lowercase().as_str() {
+    fn resolve_context_window(
+        explicit: Option<usize>,
+        provider: &Provider,
+        cfg: &Config,
+        model: &str,
+    ) -> usize {
+        explicit
+            .or_else(|| provider.model_context_windows.get(model).copied())
+            .or(provider.context_window)
+            .or(cfg.context_window)
+            .unwrap_or_else(|| match model.to_ascii_lowercase().as_str() {
                 model if model.contains("claude") => 200000,
                 model if model.contains("gemini") => 1000000,
                 _ => 128000,
             })
+    }
+
+    fn context_window(&self) -> usize {
+        Self::resolve_context_window(self.args.context_window, self.provider, self.cfg, self.model)
     }
 
     fn turn<'a>(&'a self, policy: &'a Policy, system: &'a str, messages: &'a [Value]) -> Turn<'a> {
@@ -325,6 +336,9 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
         _ => {}
     }
     let cfg = Config::load(&path)?;
+    if let Some(Command::Exec(exec_args)) = a.command {
+        return exec::run_exec(exec_args, a.provider, &cfg, &cwd, &home, &store);
+    }
     if let Some(cmd) = a.command {
         if let Command::Doctor { cache: true } = cmd {
             let (provider, model) = cfg.select(a.provider.as_deref(), &a.model)?;
@@ -608,14 +622,17 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
 }
 fn main() -> ExitCode {
     let args = Args::parse();
-    let json_mode = args.mode.as_deref() == Some("json");
+    let exec_json = matches!(&args.command, Some(Command::Exec(e)) if e.json);
+    let json_mode = args.mode.as_deref() == Some("json") || exec_json;
     execute(args, json_mode).unwrap_or_else(|e| {
         if e.downcast_ref::<io::Error>()
             .is_some_and(|x| x.kind() == io::ErrorKind::BrokenPipe)
         {
             return ExitCode::SUCCESS;
         }
-        if json_mode {
+        if exec_json {
+            let _ = record(exec::classify_error(&e));
+        } else if json_mode {
             let _ = record(json!({"type":"error","message":e.to_string()}));
         } else {
             eprintln!("dimo-code error: {e}");
