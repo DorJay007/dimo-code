@@ -22,6 +22,8 @@ pub struct Provider {
     #[serde(default)]
     pub aux_model: Option<String>,
     #[serde(default)]
+    pub subagent_model: Option<String>,
+    #[serde(default)]
     pub cache_ttl_seconds: Option<u64>,
     #[serde(skip)]
     pub(crate) draft: std::sync::Mutex<Option<crate::runtime::FailedDraft>>,
@@ -77,6 +79,7 @@ impl Provider {
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub aux_model: Option<String>,
+    pub subagent_model: Option<String>,
     pub providers: Vec<Provider>,
     pub default_provider_id: String,
     pub default_model: String,
@@ -165,6 +168,9 @@ impl Config {
         for p in &mut c.providers {
             if p.aux_model.is_none() {
                 p.aux_model = c.aux_model.clone();
+            }
+            if p.subagent_model.is_none() {
+                p.subagent_model = c.subagent_model.clone();
             }
             p.usage_file = usage_file.clone();
             use Protocol::*;

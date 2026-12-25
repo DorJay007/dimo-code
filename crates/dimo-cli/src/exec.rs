@@ -3,7 +3,10 @@ use anyhow::{Result, ensure};
 use clap::Args as ClapArgs;
 use dimo_core::{
     config::{Config, Provider},
-    runtime::{self, Detail, Event, ExtendedDiagnostic, RequestError, Turn, Usage},
+    runtime::{
+        self, BudgetExceeded, BudgetGuardrails, Detail, Event, ExtendedDiagnostic, ModelRouter,
+        RequestError, SubagentConfig, Turn, Usage, VerifyConfig, WorkflowSnapshot,
+    },
     session::{Store, new_id},
     tools::{Mode, Policy, ProposalDecision, post_edit::PostEditCheckConfig, shell},
 };
@@ -108,6 +111,39 @@ pub(crate) struct ExecArgs {
     /// 编辑后启用轻量编译/静态检查（仅在 permission-mode 为 auto/full 且启用 Shell 时生效）
     #[arg(long)]
     pub post_edit_check: bool,
+    /// 启用严格预提交 Tree-sitter 语法校验（任一文件存在语法错误则整组 0 落盘拒绝）
+    #[arg(long)]
+    pub strict_syntax: bool,
+    /// 禁用原生只读探索子代理（delegate_explore）
+    #[arg(long)]
+    pub no_subagents: bool,
+    /// 为辅助摘要/压缩指定独立模型（未指定时回退配置或主模型）
+    #[arg(long)]
+    pub aux_model: Option<String>,
+    /// 为只读探索子代理指定独立模型（未指定时回退配置或主模型）
+    #[arg(long)]
+    pub subagent_model: Option<String>,
+    /// 启用显式 Plan -> Execute -> Verify 状态机与 update_plan 工具
+    #[arg(long)]
+    pub workflow: bool,
+    /// 修改后自动执行的验证命令（仅在允许 Shell 的权限模式下生效）
+    #[arg(long)]
+    pub verify_cmd: Option<String>,
+    /// 验证失败后的最大自动修复重试次数
+    #[arg(long, default_value_t = 2)]
+    pub max_verify_retries: u32,
+    /// 预算守护：最大累计输入 Token 上限
+    #[arg(long)]
+    pub max_input_tokens: Option<u64>,
+    /// 预算守护：最大累计总 Token（输入+输出）上限
+    #[arg(long)]
+    pub max_total_tokens: Option<u64>,
+    /// 预算守护：最大运行墙钟秒数
+    #[arg(long)]
+    pub max_wall_seconds: Option<u64>,
+    /// 预算守护：单次任务最大子代理调用次数
+    #[arg(long)]
+    pub max_subagent_calls: Option<u32>,
     /// 恢复指定历史会话（与 --ephemeral 互斥）
     #[arg(short, long, aliases = ["session", "fork"], conflicts_with_all = ["ephemeral", "again"])]
     pub resume: Option<String>,
@@ -277,6 +313,9 @@ pub(crate) fn run_exec(
     if matches!(mode, Mode::Agent) && !args.allow_edit.is_empty() {
         policy.enable_edit_proposals(&args.allow_edit)?;
     }
+    if args.strict_syntax {
+        policy.set_strict_precommit_syntax(true);
+    }
     policy.configure_retrieval(!args.no_index, args.allow_project_context, home)?;
     if args.allow_project_context && matches!(mode, Mode::Agent) {
         policy.enable_project_files()?;
@@ -285,6 +324,55 @@ pub(crate) fn run_exec(
     }
     if args.workspace_context {
         policy.enable_workspace_context();
+    }
+
+    let router = ModelRouter::new(
+        model,
+        args.aux_model
+            .clone()
+            .or_else(|| provider.aux_model.clone())
+            .or_else(|| cfg.aux_model.clone()),
+        args.subagent_model
+            .clone()
+            .or_else(|| provider.subagent_model.clone())
+            .or_else(|| cfg.subagent_model.clone()),
+    );
+    policy.set_model_router(router);
+    policy.set_budget_guardrails(BudgetGuardrails {
+        max_input_tokens: args.max_input_tokens,
+        max_total_tokens: args.max_total_tokens,
+        max_wall_seconds: args.max_wall_seconds,
+        max_subagent_calls: args.max_subagent_calls,
+    });
+
+    if !args.no_subagents
+        && matches!(mode, Mode::Agent)
+        && (!args.allow_read.is_empty() || args.allow_project_context)
+    {
+        let _ = policy.enable_subagents(SubagentConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+
+    let restored_workflow: Option<WorkflowSnapshot> = history
+        .workflow
+        .as_ref()
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let verify_cfg = args
+        .verify_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cmd| {
+            VerifyConfig::new(
+                cmd,
+                args.max_verify_retries,
+                Duration::from_millis(cfg.timeout_ms.min(120_000)),
+            )
+        });
+    if args.workflow || verify_cfg.is_some() || restored_workflow.is_some() {
+        policy.enable_workflow(restored_workflow, verify_cfg);
     }
 
     let applied_edits = Arc::new(AtomicUsize::new(0));
@@ -325,8 +413,8 @@ pub(crate) fn run_exec(
 
     let shell_enabled = cfg!(unix)
         && matches!(mode, Mode::Agent)
-        && args.allow_project_context
-        && perm_mode.allows_shell();
+        && perm_mode.allows_shell()
+        && (args.allow_project_context || args.verify_cmd.is_some());
     if shell_enabled {
         let allow_destructive = perm_mode == ExecPermissionMode::Full;
         policy.require_approval(move |calls, decision| {
@@ -377,11 +465,13 @@ pub(crate) fn run_exec(
     let any_cache_cliff = Arc::new(AtomicBool::new(false));
     let intercepted_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let loop_guard_tokens_saved = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let budget_exceeded: Arc<Mutex<Option<BudgetExceeded>>> = Arc::new(Mutex::new(None));
 
     let ext_state = step_state.clone();
     let ext_cliff = any_cache_cliff.clone();
     let ext_intercepted = intercepted_calls.clone();
     let ext_saved = loop_guard_tokens_saved.clone();
+    let ext_budget = budget_exceeded.clone();
     let ext_model = model.to_owned();
     policy.observe_extended(Arc::new(move |diag| match diag {
         ExtendedDiagnostic::Cache {
@@ -434,6 +524,88 @@ pub(crate) fn run_exec(
                     "estimatedTokensSaved": estimated_tokens_saved,
                     "totalIntercepted": total_intercepted,
                     "totalTokensSaved": total_tokens_saved,
+                }));
+            }
+        }
+        ExtendedDiagnostic::SubagentStart {
+            step,
+            call_id,
+            model,
+            task_preview,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "subagent_start",
+                "step": step,
+                "id": call_id,
+                "model": model,
+                "task": task_preview,
+            }));
+        }
+        ExtendedDiagnostic::SubagentEnd {
+            step,
+            call_id,
+            model,
+            status,
+            elapsed_ms,
+            usage,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "subagent_end",
+                "step": step,
+                "id": call_id,
+                "model": model,
+                "status": status,
+                "elapsedMs": elapsed_ms,
+                "usage": usage,
+            }));
+        }
+        ExtendedDiagnostic::WorkflowPhase {
+            step,
+            phase,
+            steps_total,
+            steps_completed,
+            verify_attempts,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "workflow_phase",
+                "step": step,
+                "phase": phase,
+                "stepsTotal": steps_total,
+                "stepsCompleted": steps_completed,
+                "verifyAttempts": verify_attempts,
+            }));
+        }
+        ExtendedDiagnostic::VerifyResult {
+            step,
+            attempt,
+            passed,
+            exit_code,
+            timed_out,
+            raw_bytes,
+            compressed_bytes,
+        } if json_mode => {
+            let _ = record(json!({
+                "type": "verify_result",
+                "step": step,
+                "attempt": attempt,
+                "passed": passed,
+                "exitCode": exit_code,
+                "timedOut": timed_out,
+                "rawBytes": raw_bytes,
+                "compressedBytes": compressed_bytes,
+            }));
+        }
+        ExtendedDiagnostic::BudgetExceeded(exceeded) => {
+            if let Ok(mut slot) = ext_budget.lock() {
+                *slot = Some(exceeded.clone());
+            }
+            if json_mode {
+                let _ = record(json!({
+                    "type": "budget_exceeded",
+                    "kind": exceeded.kind,
+                    "limit": exceeded.limit,
+                    "observed": exceeded.observed,
+                    "roleUsage": exceeded.role_usage,
                 }));
             }
         }
@@ -636,6 +808,10 @@ pub(crate) fn run_exec(
     };
 
     history.messages = messages;
+    let workflow_snap = policy.workflow_snapshot();
+    if let Some(ref wf) = workflow_snap {
+        history.workflow = serde_json::to_value(wf).ok();
+    }
     let text = history
         .messages
         .last()
@@ -646,10 +822,13 @@ pub(crate) fn run_exec(
     }
 
     if json_mode {
-        record(json!({
+        let role_usage = policy.role_usage();
+        let exceeded = budget_exceeded.lock().ok().and_then(|guard| guard.clone());
+        let mut end = json!({
             "type": "turn_end",
             "turns": turns,
             "usage": total_usage,
+            "roleUsage": role_usage,
             "text": text,
             "elapsedMs": start.elapsed().as_millis(),
             "ephemeral": ephemeral,
@@ -657,7 +836,14 @@ pub(crate) fn run_exec(
             "cacheCliff": any_cache_cliff.load(Ordering::Relaxed),
             "interceptedCalls": intercepted_calls.load(Ordering::Relaxed),
             "estimatedTokensSaved": loop_guard_tokens_saved.load(Ordering::Relaxed),
-        }))?;
+        });
+        if let Some(wf) = workflow_snap {
+            end["workflow"] = json!(wf);
+        }
+        if let Some(ex) = exceeded {
+            end["budgetExceeded"] = json!(ex);
+        }
+        record(end)?;
     } else {
         writeln!(out)?;
     }

@@ -123,6 +123,15 @@ pub struct Policy {
     frozen_engrams: Arc<std::sync::Mutex<Option<(usize, Option<Arc<str>>)>>>,
     shell: Option<Arc<shell::Session>>,
     post_edit_checks: post_edit::PostEditCheckConfig,
+    strict_precommit_syntax: bool,
+    subagent_config: Option<crate::runtime::SubagentConfig>,
+    subagent_depth: u8,
+    cache_role: crate::runtime::ModelRole,
+    model_router: Option<Arc<crate::runtime::ModelRouter>>,
+    budget_guardrails: crate::runtime::BudgetGuardrails,
+    role_usage: Arc<std::sync::Mutex<crate::runtime::RoleUsage>>,
+    workflow: Option<Arc<std::sync::Mutex<crate::runtime::WorkflowSnapshot>>>,
+    verify_config: Option<Arc<crate::runtime::VerifyConfig>>,
     diagnostics: Option<crate::runtime::ExtendedObserver>,
     cache_session_id: Arc<str>,
     pub(crate) turn_project_revisions: Arc<std::sync::Mutex<TurnProjectRevisions>>,
@@ -160,7 +169,181 @@ impl Policy {
         crate::transaction::Proposal::lifecycle(&self.root, &versions, calls)
     }
     pub(crate) fn summary_policy(&self) -> Result<Self> {
-        Self::capture(Mode::Ask, &self.root, &[])
+        let mut policy = Self::capture(Mode::Ask, &self.root, &[])?;
+        policy.cache_role = crate::runtime::ModelRole::Auxiliary;
+        Ok(policy)
+    }
+
+    pub fn set_model_router(&mut self, router: crate::runtime::ModelRouter) {
+        self.model_router = Some(Arc::new(router));
+    }
+
+    pub(crate) fn resolve_model(
+        &self,
+        role: crate::runtime::ModelRole,
+        fallback: &str,
+    ) -> Option<String> {
+        self.model_router
+            .as_ref()
+            .map(|router| router.resolve(role, fallback).to_owned())
+    }
+
+    pub fn set_budget_guardrails(&mut self, guardrails: crate::runtime::BudgetGuardrails) {
+        self.budget_guardrails = guardrails;
+    }
+
+    pub(crate) fn budget_guardrails(&self) -> crate::runtime::BudgetGuardrails {
+        self.budget_guardrails
+    }
+
+    pub(crate) fn record_role_usage(
+        &self,
+        role: crate::runtime::ModelRole,
+        usage: crate::runtime::Usage,
+    ) {
+        if let Ok(mut guard) = self.role_usage.lock() {
+            guard.add(role, usage);
+        }
+    }
+
+    pub fn role_usage(&self) -> crate::runtime::RoleUsage {
+        self.role_usage
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn cache_role(&self) -> crate::runtime::ModelRole {
+        self.cache_role
+    }
+
+    pub fn set_strict_precommit_syntax(&mut self, strict: bool) {
+        self.strict_precommit_syntax = strict;
+    }
+
+    pub fn enable_subagents(&mut self, config: crate::runtime::SubagentConfig) -> Result<()> {
+        self.ensure_active()?;
+        ensure!(
+            self.subagent_depth < crate::runtime::MAX_SUBAGENT_DEPTH,
+            "禁止子代理递归派生（max_depth=1）"
+        );
+        ensure!(
+            matches!(self.mode, Mode::Agent) && (!self.files.is_empty() || self.project.is_some()),
+            "子代理需要 Agent 模式及已授权的只读文件或项目索引"
+        );
+        self.subagent_config = config.enabled.then_some(config);
+        Ok(())
+    }
+
+    pub fn disable_subagents(&mut self) {
+        self.subagent_config = None;
+    }
+
+    pub(crate) fn subagents_enabled(&self) -> bool {
+        self.subagent_depth < crate::runtime::MAX_SUBAGENT_DEPTH
+            && self.subagent_config.as_ref().is_some_and(|cfg| cfg.enabled)
+    }
+
+    pub(crate) fn subagent_config(&self) -> Option<&crate::runtime::SubagentConfig> {
+        self.subagent_config.as_ref()
+    }
+
+    pub(crate) fn subagent_depth(&self) -> u8 {
+        self.subagent_depth
+    }
+
+    /// Create a strictly fail-closed read-only policy for a child subagent:
+    /// - Mode::Ask, zero edit targets, zero proposal handler, zero shell, zero post-edit checks
+    /// - No recursive subagent spawning (`depth = parent.depth + 1`)
+    /// - Fresh `cache_session_id` + `ModelRole::Subagent` (never pollutes primary prompt_cache_key)
+    /// - Shares parent ACE index, read snapshots, and cancellation watch channel
+    pub(crate) fn subagent_readonly(&self) -> Result<Self> {
+        self.ensure_active()?;
+        ensure!(
+            self.subagent_depth < crate::runtime::MAX_SUBAGENT_DEPTH,
+            "禁止子代理递归派生（max_depth=1）"
+        );
+        Ok(Self {
+            archive: None,
+            engrams: self.engrams.clone(),
+            root: self.root.clone(),
+            mode: Mode::Ask,
+            files: self.files.clone(),
+            versions: self.versions.clone(),
+            authorized_versions: self.authorized_versions.clone(),
+            authorized_snapshots: self.authorized_snapshots.clone(),
+            editable: BTreeMap::new(),
+            revoked: self.revoked.clone(),
+            approval: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            proposal_handler: None,
+            index: self.index.clone(),
+            project: self.project.clone(),
+            project_files: self.project_files,
+            references: self.references.clone(),
+            frozen_engrams: Default::default(),
+            shell: None,
+            post_edit_checks: Default::default(),
+            strict_precommit_syntax: false,
+            subagent_config: None,
+            subagent_depth: self.subagent_depth + 1,
+            cache_role: crate::runtime::ModelRole::Subagent,
+            model_router: self.model_router.clone(),
+            budget_guardrails: Default::default(),
+            role_usage: Default::default(),
+            workflow: None,
+            verify_config: None,
+            diagnostics: None,
+            cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
+            turn_project_revisions: self.turn_project_revisions.clone(),
+            cache_sample: Default::default(),
+        })
+    }
+
+    pub fn enable_workflow(
+        &mut self,
+        initial: Option<crate::runtime::WorkflowSnapshot>,
+        verify: Option<crate::runtime::VerifyConfig>,
+    ) {
+        self.workflow = Some(Arc::new(std::sync::Mutex::new(
+            initial.unwrap_or_default(),
+        )));
+        self.verify_config = verify.map(Arc::new);
+    }
+
+    pub(crate) fn workflow_enabled(&self) -> bool {
+        self.workflow.is_some()
+    }
+
+    pub fn workflow_snapshot(&self) -> Option<crate::runtime::WorkflowSnapshot> {
+        self.workflow
+            .as_ref()
+            .and_then(|wf| wf.lock().ok().map(|guard| guard.clone()))
+    }
+
+    pub(crate) fn update_workflow(
+        &self,
+        f: impl FnOnce(&mut crate::runtime::WorkflowSnapshot),
+    ) -> Result<crate::runtime::WorkflowSnapshot> {
+        let wf = self.workflow.as_ref().context("任务工作流未启用")?;
+        let mut guard = wf
+            .lock()
+            .map_err(|_| anyhow::anyhow!("任务工作流状态锁定失败"))?;
+        f(&mut guard);
+        Ok(guard.clone())
+    }
+
+    pub(crate) fn verify_config(&self) -> Option<&crate::runtime::VerifyConfig> {
+        self.verify_config.as_deref()
+    }
+
+    pub(crate) fn can_run_verify_command(&self) -> bool {
+        self.verify_config
+            .as_ref()
+            .is_some_and(|cfg| !cfg.command.trim().is_empty())
+            && matches!(self.mode, Mode::Agent)
+            && self.shell.is_some()
+            && self.ensure_active().is_ok()
     }
 
     pub fn capture(mode: Mode, root: &Path, paths: &[String]) -> Result<Self> {
@@ -198,6 +381,15 @@ impl Policy {
             frozen_engrams: Default::default(),
             shell: None,
             post_edit_checks: Default::default(),
+            strict_precommit_syntax: false,
+            subagent_config: None,
+            subagent_depth: 0,
+            cache_role: crate::runtime::ModelRole::Primary,
+            model_router: None,
+            budget_guardrails: Default::default(),
+            role_usage: Default::default(),
+            workflow: None,
+            verify_config: None,
             diagnostics: None,
             cache_session_id: Arc::from(uuid::Uuid::new_v4().to_string()),
             turn_project_revisions: Default::default(),
@@ -418,10 +610,22 @@ impl Policy {
                     }
                 }
             }
-            return crate::transaction::Proposal::new(&self.root, &versions, arguments);
+            return crate::transaction::Proposal::new_with_options(
+                &self.root,
+                &versions,
+                arguments,
+                self.strict_precommit_syntax,
+                None,
+            );
         }
         ensure!(!self.editable.is_empty(), "未授权编辑提案");
-        crate::transaction::Proposal::new(&self.root, &self.editable, arguments)
+        crate::transaction::Proposal::new_with_options(
+            &self.root,
+            &self.editable,
+            arguments,
+            self.strict_precommit_syntax,
+            None,
+        )
     }
 
     pub fn configure_retrieval(&mut self, local: bool, project: bool, home: &Path) -> Result<()> {
@@ -519,6 +723,8 @@ impl Policy {
             .into_iter()
             .chain(shell::schemas())
             .filter(|f| self.access(f["name"].as_str().unwrap_or_default()).is_some())
+            .chain(self.subagents_enabled().then(crate::runtime::subagent_schema))
+            .chain(self.workflow_enabled().then(crate::runtime::plan_schema))
             .chain(["create_file","delete_file","rename_file"].into_iter().filter(|name|self.project_edits() && self.edit_enabled(name)).map(|name|{
                 let mut properties=json!({"path":{"type":"string"}});
                 if name!="delete_file" {properties[if name=="create_file"{"content"}else{"to"}]=json!({"type":"string"});}
@@ -568,6 +774,18 @@ impl Policy {
                 "工具请求无效"
             );
             return Ok(json!({"edit": true}));
+        }
+        if call.name == crate::runtime::SUBAGENT_TOOL_NAME {
+            self.ensure_active()?;
+            ensure!(self.subagents_enabled(), "未授权的工具");
+            crate::runtime::validate_subagent_call(call)?;
+            return Ok(json!({"subagent": true}));
+        }
+        if call.name == crate::runtime::PLAN_TOOL_NAME {
+            self.ensure_active()?;
+            ensure!(self.workflow_enabled(), "未授权的工具");
+            crate::runtime::validate_plan_call(call)?;
+            return Ok(json!({"workflow": true}));
         }
         self.prepare(call).map(|(scope, _)| scope)
     }
@@ -757,7 +975,12 @@ impl Call {
                 && !id.chars().any(char::is_control)
                 && (matches!(
                     name,
-                    "propose_edits" | "create_file" | "delete_file" | "rename_file"
+                    "propose_edits"
+                        | "create_file"
+                        | "delete_file"
+                        | "rename_file"
+                        | "delegate_explore"
+                        | "update_plan"
                 ) || REGISTRY.iter().any(|(n, _)| *n == name)),
             "工具请求无效或未开放"
         );

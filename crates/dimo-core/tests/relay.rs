@@ -1310,3 +1310,582 @@ async fn ace_incremental_sync_after_edit_and_byte_deterministic_repo_map() {
         .unwrap();
     assert_eq!(map_after, map_fresh, "repo_map must be 100% byte-deterministic across fresh index builds");
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn parallel_readonly_subagents_preserve_order_isolate_cache_keys_and_deny_writes() {
+    use dimo_core::runtime::{ExtendedDiagnostic, ModelRouter, SubagentConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mod_a.rs"), "pub fn alpha_calc() -> i32 { 1 }\n").unwrap();
+    std::fs::write(root.path().join("mod_b.rs"), "pub fn beta_calc() -> i32 { 2 }\n").unwrap();
+
+    // Multi-connection concurrent mock Responses server that routes replies by request content!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let cap_clone = captured.clone();
+    let parent_turn = Arc::new(AtomicUsize::new(0));
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_srv = done_flag.clone();
+
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut workers = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done_srv.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let cap = cap_clone.clone();
+                    let pturn = parent_turn.clone();
+                    workers.push(std::thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut size = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some(len) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                size = len.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut req_bytes = vec![0u8; size];
+                        reader.read_exact(&mut req_bytes).unwrap();
+                        let req: Value = serde_json::from_slice(&req_bytes).unwrap();
+                        let req_str = req.to_string();
+                        let is_subagent = req_str.contains("read-only exploration subagent");
+
+                        let body = if !is_subagent {
+                            let n = pturn.fetch_add(1, Ordering::SeqCst);
+                            cap.lock().unwrap().push((format!("parent-{n}"), req));
+                            if n == 0 {
+                                // Parent turn 1: dispatch 3 parallel subagents in one batch!
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({
+                                        "type": "response.completed",
+                                        "response": {
+                                            "status": "completed",
+                                            "usage": {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 40},
+                                            "output": [
+                                                {"type":"function_call","call_id":"sub-a","name":"delegate_explore","arguments":json!({"task":"Inspect mod_a.rs","focus_paths":["mod_a.rs"]}).to_string()},
+                                                {"type":"function_call","call_id":"sub-b","name":"delegate_explore","arguments":json!({"task":"Inspect mod_b.rs","focus_paths":["mod_b.rs"]}).to_string()},
+                                                {"type":"function_call","call_id":"sub-bad","name":"delegate_explore","arguments":json!({"task":"Attempt illegal edit on mod_a.rs"}).to_string()}
+                                            ]
+                                        }
+                                    })
+                                )
+                            } else {
+                                COMPLETE.to_owned()
+                            }
+                        } else {
+                            // Subagent request! Add small delay for mod_a & mod_b to verify parallel execution.
+                            let label = if req_str.contains("Inspect mod_a.rs") {
+                                "sub-a"
+                            } else if req_str.contains("Inspect mod_b.rs") {
+                                "sub-b"
+                            } else {
+                                "sub-bad"
+                            };
+                            cap.lock().unwrap().push((label.to_owned(), req));
+                            if label == "sub-bad" {
+                                // Malicious/misbehaving subagent tries to call propose_edits!
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({
+                                        "type": "response.completed",
+                                        "response": {
+                                            "status": "completed",
+                                            "usage": {"input_tokens": 120, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 20},
+                                            "output": [{
+                                                "type": "function_call",
+                                                "call_id": "illegal-edit",
+                                                "name": "propose_edits",
+                                                "arguments": json!({"changes":[{"path":"mod_a.rs","old_str":"1","new_str":"999"}]}).to_string()
+                                            }]
+                                        }
+                                    })
+                                )
+                            } else {
+                                std::thread::sleep(Duration::from_millis(70));
+                                let reply_json = if label == "sub-a" {
+                                    json!({"summary":"Found alpha_calc in mod_a.rs","key_files":["mod_a.rs"],"symbols":["alpha_calc"],"open_questions":[]}).to_string()
+                                } else {
+                                    json!({"summary":"Found beta_calc in mod_b.rs","key_files":["mod_b.rs"],"symbols":["beta_calc"],"open_questions":[]}).to_string()
+                                };
+                                format!(
+                                    "data: {}\n\ndata: {}\n\n",
+                                    json!({"type":"response.output_text.delta","delta":reply_json}),
+                                    json!({
+                                        "type":"response.completed",
+                                        "response":{
+                                            "status":"completed",
+                                            "usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":0},"output_tokens":30},
+                                            "output":[{"type":"message","content":[{"type":"output_text","text":reply_json}]}]
+                                        }
+                                    })
+                                )
+                            }
+                        };
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n{body}"
+                        )
+                        .unwrap();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let paths = vec!["mod_a.rs".to_owned(), "mod_b.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    policy.set_model_router(ModelRouter::new(
+        "gpt-6.3-astra",
+        None,
+        Some("gpt-sub-fast".into()),
+    ));
+    policy
+        .enable_subagents(SubagentConfig {
+            enabled: true,
+            max_parallel: 4,
+            default_max_turns: 4,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+
+    let sub_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sub_sink = sub_events.clone();
+    policy.observe_extended(Arc::new(move |diag| match diag {
+        ExtendedDiagnostic::SubagentStart { call_id, .. } => {
+            sub_sink.lock().unwrap().push(format!("start:{call_id}"));
+        }
+        ExtendedDiagnostic::SubagentEnd {
+            call_id, status, ..
+        } => {
+            sub_sink
+                .lock()
+                .unwrap()
+                .push(format!("end:{call_id}:{status}"));
+        }
+        _ => {}
+    }));
+
+    let msgs = vec![json!({"role":"user","content":"Explore mod_a and mod_b in parallel"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 6,
+        model: "gpt-6.3-astra",
+        system: "primary system",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(8),
+    };
+    let started = std::time::Instant::now();
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let elapsed = started.elapsed();
+    done_flag.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    // 1. Disk must be 100% untouched (sub-bad write attempt denied!).
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("mod_a.rs")).unwrap(),
+        "pub fn alpha_calc() -> i32 { 1 }\n"
+    );
+
+    // 2. Inspect captured requests: verify routing, cache key isolation, and strict parent append-only order!
+    let log = captured.lock().unwrap();
+    let parent0 = &log.iter().find(|(k, _)| k == "parent-0").unwrap().1;
+    let parent1 = &log.iter().find(|(k, _)| k == "parent-1").unwrap().1;
+    let sub_a = &log.iter().find(|(k, _)| k == "sub-a").unwrap().1;
+    let sub_b = &log.iter().find(|(k, _)| k == "sub-b").unwrap().1;
+    let sub_bad = &log.iter().find(|(k, _)| k == "sub-bad").unwrap().1;
+
+    // Subagents routed to gpt-sub-fast and have completely isolated prompt_cache_keys!
+    assert_eq!(parent0["model"], "gpt-6.3-astra");
+    assert_eq!(sub_a["model"], "gpt-sub-fast");
+    assert_eq!(sub_b["model"], "gpt-sub-fast");
+    assert_ne!(sub_a["prompt_cache_key"], parent0["prompt_cache_key"]);
+    assert_ne!(sub_b["prompt_cache_key"], parent0["prompt_cache_key"]);
+    assert_ne!(sub_a["prompt_cache_key"], sub_b["prompt_cache_key"]);
+    // Subagents must NEVER receive edit or delegate_explore tools!
+    let sub_tools_str = sub_bad["tools"].to_string();
+    assert!(!sub_tools_str.contains("propose_edits"));
+    assert!(!sub_tools_str.contains("delegate_explore"));
+    assert!(!sub_tools_str.contains("run_shell"));
+
+    // Parent turn 0 -> turn 1 is byte-exact append-only, and outputs are strictly ordered: sub-a, sub-b, sub-bad!
+    assert_eq!(parent0["prompt_cache_key"], parent1["prompt_cache_key"]);
+    let p0_in = serde_json::to_vec(&parent0["input"]).unwrap();
+    let p1_in = serde_json::to_vec(&parent1["input"]).unwrap();
+    let mut prefix = p0_in[..p0_in.len() - 1].to_vec();
+    prefix.push(b',');
+    assert!(p1_in.starts_with(&prefix));
+
+    let outputs: Vec<&Value> = parent1["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .collect();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[0]["call_id"], "sub-a");
+    assert_eq!(outputs[1]["call_id"], "sub-b");
+    assert_eq!(outputs[2]["call_id"], "sub-bad");
+    assert!(outputs[0]["output"].as_str().unwrap().contains("alpha_calc"));
+    assert!(outputs[1]["output"].as_str().unwrap().contains("beta_calc"));
+    let bad_report: Value = serde_json::from_str(outputs[2]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_report["status"], "denied");
+
+    // Role usage accurately splits primary vs subagent!
+    let role_usage = policy.role_usage();
+    assert_eq!(role_usage.primary.input_tokens, 600); // 500 + 100
+    assert_eq!(role_usage.subagent.input_tokens, 520); // 200 + 200 + 120
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "parallel subagents took too long: {elapsed:?}"
+    );
+    let evs = sub_events.lock().unwrap();
+    assert!(evs.iter().any(|e| e == "end:sub-a:completed"));
+    assert!(evs.iter().any(|e| e == "end:sub-b:completed"));
+    assert!(evs.iter().any(|e| e == "end:sub-bad:denied"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn workflow_plan_execute_verify_loop_with_rtk_and_session_resume() {
+    use dimo_core::{
+        runtime::{TaskPhase, VerifyConfig},
+        session::{History, Store, new_id},
+        tools::ProposalDecision,
+    };
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("app.py"), "def answer():\n    return 0\n").unwrap();
+
+    // Round 1: update_plan (Plan -> Execute)
+    // Round 2: propose_edits (sets return 1 -> wrong!)
+    // Round 3: finish text -> triggers Verify (fails!) -> appends RTK error -> returns to Execute!
+    // Round 4: propose_edits (fixes return 42!)
+    // Round 5: update_plan (marks steps completed)
+    // Round 6: finish text -> triggers Verify (passes!) -> Completed!
+    let replies = vec![
+        call(
+            "p1",
+            "update_plan",
+            json!({
+                "phase": "execute",
+                "steps": [
+                    {"id": "s1", "title": "Update answer()", "status": "in_progress", "files": ["app.py"]},
+                    {"id": "s2", "title": "Verify result", "status": "pending", "files": ["app.py"]}
+                ]
+            }),
+        ),
+        call(
+            "e1",
+            "propose_edits",
+            json!({"changes": [{"path": "app.py", "old_str": "return 0", "new_str": "return 1"}]}),
+        ),
+        COMPLETE.to_owned(),
+        call(
+            "e2",
+            "propose_edits",
+            json!({"changes": [{"path": "app.py", "old_str": "return 1", "new_str": "return 42"}]}),
+        ),
+        call(
+            "p2",
+            "update_plan",
+            json!({
+                "phase": "verify",
+                "steps": [
+                    {"id": "s1", "title": "Update answer()", "status": "completed", "files": ["app.py"]},
+                    {"id": "s2", "title": "Verify result", "status": "completed", "files": ["app.py"]}
+                ]
+            }),
+        ),
+        COMPLETE.to_owned(),
+    ];
+
+    let (addr, server) = spawn_raw_mock_responses(replies);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let paths = vec!["app.py".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths).unwrap();
+    policy.enable_edit_proposals(&paths).unwrap();
+    policy.require_approval(|_, tx| {
+        let _ = tx.send(true);
+        Ok(())
+    });
+    policy.enable_shell().unwrap();
+    policy.enable_workflow(
+        None,
+        Some(VerifyConfig::new(
+            "python3 -c 'import app; assert app.answer() == 42, f\"got {app.answer()}\"'",
+            2,
+            Duration::from_secs(10),
+        )),
+    );
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role":"user","content":"Make answer() return 42"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 12,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    assert_eq!(raw.len(), 6);
+    assert_strict_append_only_prefix(&raw);
+
+    // Round 4 request must contain the failed Verify feedback (AssertionError: got 1)!
+    let req4_str = String::from_utf8_lossy(&raw[3]);
+    assert!(req4_str.contains("Verify attempt 1/3 failed") && req4_str.contains("got 1"));
+
+    let wf = policy.workflow_snapshot().unwrap();
+    assert_eq!(wf.phase, TaskPhase::Completed);
+    assert_eq!(wf.verify_attempts, 2);
+    assert_eq!(wf.last_verify_passed, Some(true));
+    assert_eq!(wf.modified_files, vec!["app.py"]);
+
+    // Persist and reload session checkpoint: workflow phase, plan, and cache_session_id survive intact!
+    let store = Store::new(home.path(), root.path().to_path_buf()).unwrap();
+    let sid = new_id();
+    store
+        .save(
+            &sid,
+            &History {
+                id: String::new(),
+                cache_session_id: sid.clone(),
+                workflow: Some(serde_json::to_value(&wf).unwrap()),
+                messages: final_msgs,
+            },
+        )
+        .unwrap();
+    let loaded = store.load(&sid).unwrap();
+    assert_eq!(loaded.cache_session_id, sid);
+    let restored: dimo_core::runtime::WorkflowSnapshot =
+        serde_json::from_value(loaded.workflow.unwrap()).unwrap();
+    assert_eq!(restored, wf);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn dual_model_router_budget_guardrail_and_multi_file_ace_batch_refresh() {
+    use dimo_core::{
+        runtime::{BudgetGuardrails, ExtendedDiagnostic, ModelRouter, SubagentConfig, TaskPhase},
+        tools::ProposalDecision,
+    };
+
+    let call = |id: &str, name: &str, args: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 600, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 100},
+                    "output": [{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]
+                }
+            })
+        )
+    };
+
+    // Part A: Multi-file (3 files) atomic propose_edits refreshes ACE in one batch for all 3 new symbols!
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("f1.rs"), "pub fn old1() {}\n").unwrap();
+    std::fs::write(root.path().join("f2.rs"), "pub fn old2() {}\n").unwrap();
+    std::fs::write(root.path().join("f3.rs"), "pub fn old3() {}\n").unwrap();
+
+    let read3 = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type":"function_call","call_id":"r1","name":"read_file","arguments":json!({"path":"f1.rs"}).to_string()},
+                    {"type":"function_call","call_id":"r2","name":"read_file","arguments":json!({"path":"f2.rs"}).to_string()},
+                    {"type":"function_call","call_id":"r3","name":"read_file","arguments":json!({"path":"f3.rs"}).to_string()}
+                ]
+            }
+        })
+    );
+    let edit3 = call(
+        "e-all",
+        "propose_edits",
+        json!({
+            "changes": [
+                {"path": "f1.rs", "old_str": "old1", "new_str": "ace_sym_one"},
+                {"path": "f2.rs", "old_str": "old2", "new_str": "ace_sym_two"},
+                {"path": "f3.rs", "old_str": "old3", "new_str": "ace_sym_three"}
+            ]
+        }),
+    );
+    let map_call = call("m-all", "repo_map", json!({}));
+    let (addr, server) = spawn_raw_mock_responses(vec![read3, edit3, map_call, COMPLETE.to_owned()]);
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[]).unwrap();
+    policy.configure_retrieval(true, true, home.path()).unwrap();
+    policy.enable_project_files().unwrap();
+    let h = home.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&h)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&h, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+    let msgs = vec![json!({"role":"user","content":"rename all 3"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw = server.join().unwrap();
+    let req4: Value = serde_json::from_slice(&raw[3]).unwrap();
+    let map_out = req4["input"].as_array().unwrap().last().unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert!(
+        map_out.contains("ace_sym_one")
+            && map_out.contains("ace_sym_two")
+            && map_out.contains("ace_sym_three"),
+        "single-shot ACE refresh missed new symbols:\n{map_out}"
+    );
+
+    // Part B: BudgetGuardrails gracefully stops on max_total_tokens and max_subagent_calls!
+    let (addr_b, server_b) = spawn_raw_mock_responses(vec![call(
+        "s-over",
+        "delegate_explore",
+        json!({"task": "check f1"}),
+    )]);
+    let provider_b: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{addr_b}")
+    }))
+    .unwrap();
+    let mut policy_b = Policy::capture(Mode::Agent, root.path(), &["f1.rs".into()]).unwrap();
+    policy_b.set_model_router(ModelRouter::new("gpt-6.3-astra", None, None));
+    policy_b
+        .enable_subagents(SubagentConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    policy_b.enable_workflow(None, None);
+    policy_b.set_budget_guardrails(BudgetGuardrails {
+        max_subagent_calls: Some(0),
+        ..Default::default()
+    });
+    let exceeded_kind = Arc::new(Mutex::new(None::<String>));
+    let ex_sink = exceeded_kind.clone();
+    policy_b.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::BudgetExceeded(ex) = diag {
+            *ex_sink.lock().unwrap() = Some(ex.kind.to_owned());
+        }
+    }));
+    let turn_b = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy_b,
+        max_turns: 4,
+        model: "gpt-6.3-astra",
+        system: "test",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(5),
+    };
+    let res_msgs = runtime::run(&provider_b, turn_b, |_| Ok(())).await.unwrap();
+    let _ = server_b.join().unwrap();
+    assert_eq!(
+        exceeded_kind.lock().unwrap().as_deref(),
+        Some("max_subagent_calls")
+    );
+    assert_eq!(policy_b.workflow_snapshot().unwrap().phase, TaskPhase::Blocked);
+    assert!(
+        res_msgs
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("max_subagent_calls")
+    );
+}

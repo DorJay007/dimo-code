@@ -403,3 +403,70 @@ fn exec_permission_mode_ask_rejects_edits_without_modifying_disk() {
     }));
     assert_eq!(events.last().unwrap()["appliedEdits"], 0);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn exec_emits_budget_exceeded_role_usage_and_persists_workflow_checkpoint() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+
+    // Round 1 uses 1200 input + 200 output = 1400 total tokens (> max_total_tokens 1000) ->
+    // step 2 gracefully triggers budget_exceeded and persists workflow checkpoint!
+    let (url, server) = spawn_mock_responses(vec![sse_tool_call(
+        "r1",
+        "read",
+        json!({"path": "a.rs"}),
+        1200,
+        0,
+        200,
+    )]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("NO_PROXY", "*")
+        .args([
+            "exec",
+            "--json",
+            "--workflow",
+            "--no-subagents",
+            "--aux-model",
+            "gpt-aux-mini",
+            "--subagent-model",
+            "gpt-sub-fast",
+            "--max-total-tokens",
+            "1000",
+            "--allow-read",
+            "a.rs",
+            "inspect a.rs",
+        ])
+        .output()
+        .unwrap();
+    let _ = server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "expected graceful exit on budget guardrail: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|ev| {
+        ev["type"] == "budget_exceeded" && ev["kind"] == "max_total_tokens"
+    }));
+    let end = events.last().unwrap();
+    assert_eq!(end["type"], "turn_end");
+    assert_eq!(end["budgetExceeded"]["kind"], "max_total_tokens");
+    assert_eq!(end["roleUsage"]["primary"]["inputTokens"], 1200);
+    assert_eq!(end["workflow"]["phase"], "blocked");
+    // Session (with workflow checkpoint) must have been persisted under home/sessions!
+    assert!(home.path().join("sessions").exists());
+}

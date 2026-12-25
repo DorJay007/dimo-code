@@ -727,3 +727,131 @@ fn edit_validation_failure_reports_structured_anchor_and_drift_diagnostics() -> 
     assert!(drift.snippet.is_some());
     Ok(())
 }
+
+#[test]
+fn cross_file_atomic_group_all_or_nothing_precommit_syntax_and_group_undo() -> Result<()> {
+    use crate::tools::{Mode, Policy};
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let a = root.path().join("a.rs");
+    let b = root.path().join("b.rs");
+    let c = root.path().join("c.rs");
+    fs::write(&a, "pub fn a() -> i32 { 1 }\n")?;
+    fs::write(&b, "pub fn b() -> i32 { 2 }\n")?;
+    fs::write(&c, "pub fn c() -> i32 { 3 }\n")?;
+
+    let paths = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths)?;
+    policy.enable_edit_proposals(&paths)?;
+
+    // 1. All-or-nothing: 3rd file fails match -> 0 disk writes on files 1, 2, 3!
+    let err3 = policy
+        .propose(&json!({
+            "changes": [
+                {"path": "a.rs", "old_str": "{ 1 }", "new_str": "{ 10 }"},
+                {"path": "b.rs", "old_str": "{ 2 }", "new_str": "{ 20 }"},
+                {"path": "c.rs", "old_str": "NOT_THERE", "new_str": "{ 30 }"}
+            ]
+        }))
+        .err()
+        .unwrap();
+    let f3 = err3.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(f3.path, "c.rs");
+    assert_eq!(fs::read_to_string(&a)?, "pub fn a() -> i32 { 1 }\n");
+    assert_eq!(fs::read_to_string(&b)?, "pub fn b() -> i32 { 2 }\n");
+    assert_eq!(fs::read_to_string(&c)?, "pub fn c() -> i32 { 3 }\n");
+
+    // 1b. Multiple failures collect all failing files in `file_failures`.
+    let err_multi = policy
+        .propose(&json!({
+            "changes": [
+                {"path": "a.rs", "old_str": "{ 1 }", "new_str": "{ 10 }"},
+                {"path": "b.rs", "old_str": "NOPE_B", "new_str": "{ 20 }"},
+                {"path": "c.rs", "old_str": "NOPE_C", "new_str": "{ 30 }"}
+            ]
+        }))
+        .err()
+        .unwrap();
+    let fm = err_multi.downcast_ref::<EditValidationFailure>().unwrap();
+    let sub = fm.file_failures.as_ref().unwrap();
+    assert_eq!(sub.len(), 2);
+    assert_eq!(sub[0].path, "b.rs");
+    assert_eq!(sub[1].path, "c.rs");
+
+    // 2. Strict pre-commit Tree-sitter syntax validation rejects broken Rust in file 3 with 0 disk writes!
+    policy.set_strict_precommit_syntax(true);
+    let err_syn = policy
+        .propose(&json!({
+            "changes": [
+                {"path": "a.rs", "old_str": "{ 1 }", "new_str": "{ 10 }"},
+                {"path": "b.rs", "old_str": "{ 2 }", "new_str": "{ 20 }"},
+                {"path": "c.rs", "old_str": "{ 3 }", "new_str": "{ let = ; }"}
+            ]
+        }))
+        .err()
+        .unwrap();
+    let fsyn = err_syn.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(fsyn.kind, Some("precommit_syntax_error"));
+    assert!(
+        fsyn.syntax_diagnostics
+            .as_ref()
+            .is_some_and(|d| !d.is_empty() && d[0].path == "c.rs")
+    );
+    assert_eq!(fs::read_to_string(&a)?, "pub fn a() -> i32 { 1 }\n");
+    assert_eq!(fs::read_to_string(&b)?, "pub fn b() -> i32 { 2 }\n");
+    assert_eq!(fs::read_to_string(&c)?, "pub fn c() -> i32 { 3 }\n");
+
+    // 3. Valid 3-file atomic commit succeeds with full metadata, and single undo reverts all 3 files!
+    let proposal = policy.propose(&json!({
+        "changes": [
+            {"path": "a.rs", "old_str": "{ 1 }", "new_str": "{ 10 }"},
+            {"path": "b.rs", "old_str": "{ 2 }", "new_str": "{ 20 }"},
+            {"path": "c.rs", "old_str": "{ 3 }", "new_str": "{ 30 }"}
+        ]
+    }))?;
+    let preview = proposal.preview(home.path())?;
+    assert_eq!(preview.summary["filesList"], json!(["a.rs", "b.rs", "c.rs"]));
+    assert!(preview.summary["fileHashes"]["a.rs"].is_array());
+    assert_eq!(preview.summary["diffStats"].as_array().unwrap().len(), 3);
+    assert_eq!(preview.summary["syntaxDiagnostics"], json!([]));
+    let token = preview.summary["approval"].as_str().unwrap();
+    let receipt = proposal.review(home.path(), Some(token))?;
+    assert_eq!(receipt["files"], 3);
+    assert_eq!(fs::read_to_string(&a)?, "pub fn a() -> i32 { 10 }\n");
+    assert_eq!(fs::read_to_string(&b)?, "pub fn b() -> i32 { 20 }\n");
+    assert_eq!(fs::read_to_string(&c)?, "pub fn c() -> i32 { 30 }\n");
+
+    let txn_id = receipt["id"].as_str().unwrap();
+    let undo_preview = execute(root.path(), home.path(), "undo", Some(txn_id), None)?;
+    execute(
+        root.path(),
+        home.path(),
+        "undo",
+        Some(txn_id),
+        undo_preview["approval"].as_str(),
+    )?;
+    assert_eq!(fs::read_to_string(&a)?, "pub fn a() -> i32 { 1 }\n");
+    assert_eq!(fs::read_to_string(&b)?, "pub fn b() -> i32 { 2 }\n");
+    assert_eq!(fs::read_to_string(&c)?, "pub fn c() -> i32 { 3 }\n");
+
+    // 4. Redo all 3, then externally tamper a.rs and c.rs -> undo MUST fail closed listing BOTH!
+    let redo_preview = execute(root.path(), home.path(), "redo", Some(txn_id), None)?;
+    execute(
+        root.path(),
+        home.path(),
+        "redo",
+        Some(txn_id),
+        redo_preview["approval"].as_str(),
+    )?;
+    fs::write(&a, "pub fn a() -> i32 { 999 }\n")?;
+    fs::write(&c, "pub fn c() -> i32 { 888 }\n")?;
+    let conflict = execute(root.path(), home.path(), "undo", Some(txn_id), None).unwrap_err();
+    let msg = conflict.to_string();
+    assert!(
+        msg.contains("a.rs") && msg.contains("c.rs"),
+        "expected both conflicted files in error: {msg}"
+    );
+    // b.rs must NOT be partially reverted!
+    assert_eq!(fs::read_to_string(&b)?, "pub fn b() -> i32 { 20 }\n");
+    Ok(())
+}
