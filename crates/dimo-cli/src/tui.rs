@@ -2226,9 +2226,13 @@ impl App {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn forget_snapshots(messages: &mut Vec<Value>) {
-    if messages.iter().all(|message| {
-        message["role"] != "tool" || message["snapshotScope"]["localProject"].is_string()
-    }) {
+    let has_explicit_snapshot = messages.iter().any(|message| {
+        message["role"] == "tool"
+            && (message["snapshotScope"]["path"].is_string()
+                || message["snapshotScope"]["snapshots"].is_object()
+                || message["snapshotScope"].is_null())
+    });
+    if !has_explicit_snapshot {
         return;
     }
     messages.retain(|message| {
@@ -3418,6 +3422,86 @@ mod tests {
             assert!(detail_screen.contains("探索记录（6项）"), "{detail_screen}");
             assert!(detail_screen.contains("file_outline"), "{detail_screen}");
             assert!(detail_screen.contains("repo_map"), "{detail_screen}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn exploration_pagination_is_not_flagged_as_error_and_parallel_wall_time_not_summed() -> Result<()> {
+        with_screen(|app, chat, terminal| {
+            // 4 parallel exploration tools, 3 of them paginated/clipped (truncated=true, state="completed"),
+            // each reporting duration_ms=18_000 (waiting concurrently on index warm-up).
+            let calls = [
+                ("p1", "list_files", json!({}), json!({"files":["a.rs"],"next_offset":200}).to_string(), true),
+                ("p2", "list_files", json!({"offset":200}), json!({"files":["b.rs"],"next_offset":400}).to_string(), true),
+                ("p3", "codebase-retrieval-raw", json!({"queries":["q"]}), json!({"results":[{"path":"a.rs","clipped":true}]}).to_string(), true),
+                ("p4", "read_file", json!({"path":"a.rs"}), json!({"offset":0,"next_offset":null,"total_bytes":10,"text":"fn a() {}"}).to_string(), false),
+            ];
+            for (id, name, args, _, _) in &calls {
+                let call = dimo_core::tools::Call {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    arguments: args.clone(),
+                };
+                app.update(runtime::Event::Tool(&call, false));
+            }
+            for (id, name, args, out, truncated) in &calls {
+                let call = dimo_core::tools::Call {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    arguments: args.clone(),
+                };
+                app.handle_diagnostic(Diagnostic {
+                    version: 1,
+                    step: 1,
+                    attempt: 1,
+                    summary: false,
+                    detail: DiagDetail::ToolState {
+                        call_id: (*id).into(),
+                        state: "completed",
+                        duration_ms: 18_000,
+                        truncated: *truncated,
+                        next_offset: if *truncated { Some(200) } else { None },
+                        local_cache_hit: false,
+                    },
+                });
+                app.update(runtime::Event::ToolResult(&call, out));
+            }
+            terminal.draw(|frame| app.draw(frame, chat))?;
+            let rendered = screen(terminal).join("\n");
+            assert!(rendered.contains("已完成4项探索"), "{rendered}");
+            // Normal pagination/clipping MUST NOT be flagged as "项异常"
+            assert!(!rendered.contains("项异常"), "paginated tools must not trigger 项异常: {rendered}");
+            assert!(rendered.contains("✓"), "{rendered}");
+            // Concurrent 18s tools MUST NOT be summed into 72.00s!
+            assert!(rendered.contains("18.00s"), "parallel wall time should be 18.00s, not summed: {rendered}");
+            assert!(!rendered.contains("72.00s"), "{rendered}");
+
+            // Now add a genuine recoverableError -> MUST display "1项异常"
+            let bad = dimo_core::tools::Call {
+                id: "p5".into(),
+                name: "read_file".into(),
+                arguments: json!({"path":"missing.rs"}),
+            };
+            app.update(runtime::Event::Tool(&bad, false));
+            app.handle_diagnostic(Diagnostic {
+                version: 1,
+                step: 1,
+                attempt: 1,
+                summary: false,
+                detail: DiagDetail::ToolState {
+                    call_id: "p5".into(),
+                    state: "recoverableError",
+                    duration_ms: 50,
+                    truncated: false,
+                    next_offset: None,
+                    local_cache_hit: false,
+                },
+            });
+            app.update(runtime::Event::ToolResult(&bad, r#"{"error":"Not found"}"#));
+            terminal.draw(|frame| app.draw(frame, chat))?;
+            let rendered_err = screen(terminal).join("\n");
+            assert!(rendered_err.contains("1项异常"), "genuine recoverableError must show 1项异常: {rendered_err}");
             Ok(())
         })
     }

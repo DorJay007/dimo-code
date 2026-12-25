@@ -23,8 +23,13 @@ impl Policy {
     pub fn enable_history_slices(&mut self, capacity: usize) -> Result<()> {
         self.ensure_active()?;
         ensure!((1..=16).contains(&capacity), "历史切片保留数量为 1–16");
+        let root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        let id = super::engine::store::identity(&root);
         self.archive = Some(Arc::new(Archive {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             capacity,
             entries: Default::default(),
         }));

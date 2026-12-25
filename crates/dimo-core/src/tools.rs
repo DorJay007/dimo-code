@@ -607,10 +607,45 @@ impl Policy {
         &self.cache_session_id
     }
 
+    pub(crate) fn has_workspace_read_access(&self) -> bool {
+        self.project.is_some() && self.project_files && self.files.is_empty()
+    }
+
+    pub(crate) fn history_scope(&self, call: &Call) -> Result<Value> {
+        match self.scope(call) {
+            Ok(scope) => Ok(scope),
+            Err(err) => {
+                if self.has_workspace_read_access()
+                    && matches!(call.name.as_str(), "read" | "view" | "grep-search")
+                    && let Some(worker) = self.project.as_ref()
+                {
+                    self.ensure_active()?;
+                    ensure!(
+                        !call.id.trim().is_empty()
+                            && call.id.len() <= 256
+                            && !call.id.chars().any(char::is_control)
+                            && call.arguments.is_object()
+                            && call.arguments.to_string().len() <= READ_ARGUMENT_BYTES,
+                        "工具请求无效"
+                    );
+                    if let Some(path) = call.arguments.get("path").and_then(Value::as_str)
+                        && path != "."
+                    {
+                        ensure!(is_safe_workspace_rel_path(path), "只允许工作区相对路径");
+                    }
+                    return Ok(json!({"localProject": worker.id}));
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn scope_matches(&self, expected: &Value, stored: &Value) -> bool {
         if stored == expected {
             return true;
         }
+        // Explicit --allow-read file / snapshot scopes stay strictly fail-closed on
+        // exact authorized file set and content versions.
         if let (Some(path), Some(version)) =
             (stored["path"].as_str(), stored["version"].as_str())
             && expected["path"].as_str() == Some(path)
@@ -629,6 +664,68 @@ impl Policy {
                         .iter()
                         .all(|(k, v)| stored_map.get(k).and_then(Value::as_str) == Some(v.as_str()))
             });
+        }
+        if expected["path"].is_string() || expected["snapshots"].is_object() {
+            return false;
+        }
+        // Shell session scope: accept legacy ephemeral UUID v4 scopes (v2.0.0/v2.0.1)
+        // and missing/empty legacy scopes when full workspace access is authorized,
+        // while keeping cross-workspace deterministic hashes fail-closed.
+        if expected["shell"].is_string() {
+            if is_legacy_uuid(&stored["shell"]) {
+                return true;
+            }
+            if self.has_workspace_read_access() && is_missing_or_empty_scope(stored) {
+                return true;
+            }
+            return false;
+        }
+        // History archive scope: accept legacy ephemeral UUID v4 archive IDs when
+        // localProject is compatible (or legacy empty scope in workspace mode).
+        if expected["history"].is_string() {
+            if (stored["history"] == expected["history"] || is_legacy_uuid(&stored["history"]))
+                && (stored["localProject"] == expected["localProject"]
+                    || (self.has_workspace_read_access()
+                        && (stored["localProject"].is_null()
+                            || stored["localProject"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()))))
+            {
+                return true;
+            }
+            if self.has_workspace_read_access() && is_missing_or_empty_scope(stored) {
+                return true;
+            }
+            return false;
+        }
+        // Full workspace access (project_files enabled without --allow-read restriction):
+        // smoothly recover legacy/upgraded sessions (missing/empty snapshotScope, legacy
+        // localProject format, or workspace-relative file/snapshot scopes upgraded into
+        // full workspace mode).
+        if self.has_workspace_read_access() {
+            if is_missing_or_empty_scope(stored) {
+                return true;
+            }
+            if expected["localProject"].is_string() {
+                if stored["localProject"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return true;
+                }
+                if stored["path"]
+                    .as_str()
+                    .is_some_and(is_safe_workspace_rel_path)
+                {
+                    return true;
+                }
+                if let Some(map) = stored["snapshots"].as_object()
+                    && !map.is_empty()
+                    && map.keys().all(|k| is_safe_workspace_rel_path(k))
+                {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -1176,6 +1273,24 @@ impl Policy {
         ensure!(offset > 0 && (1..=2000).contains(&limit), "行范围无效");
         Ok((text, offset, limit))
     }
+}
+
+fn is_legacy_uuid(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+}
+
+fn is_missing_or_empty_scope(value: &Value) -> bool {
+    value.is_null() || value.as_object().is_some_and(|map| map.is_empty())
+}
+
+fn is_safe_workspace_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 pub(crate) fn hash(line: &str) -> String {

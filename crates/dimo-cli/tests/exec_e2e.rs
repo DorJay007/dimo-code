@@ -880,3 +880,124 @@ for line in sys.stdin:
     assert!(req2_str.contains("Keep handoff under 2.5k tokens"));
     assert!(req2_str.contains("Analyze dump"));
 }
+
+#[cfg(unix)]
+#[test]
+fn exec_resumes_disk_session_with_legacy_shell_uuid_and_preserves_cache_prefix() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("app.rs"), "pub fn run() {}\n").unwrap();
+
+    let (url1, server1) = spawn_mock_responses(vec![
+        sse_tool_call("c_read", "read_file", json!({"path": "app.rs"}), 400, 0, 20),
+        sse_tool_call("c_sh", "run_shell", json!({"command": "echo ok"}), 500, 350, 20),
+        sse_done("Initial inspection complete.", 600, 480, 15),
+    ]);
+    let out1 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url1)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args([
+            "exec",
+            "--json",
+            "--no-mcp",
+            "--permission-mode",
+            "full",
+            "--allow-project-context",
+            "Inspect app.rs and run shell check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "turn 1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let reqs1 = server1.join().unwrap();
+    assert_eq!(reqs1.len(), 3);
+
+    // Patch saved disk session JSONL to simulate legacy v2.0.0/v2.0.1 ephemeral shell UUID.
+    let sessions_root = home.path().join("sessions");
+    let mut session_files = Vec::new();
+    for dir_entry in std::fs::read_dir(&sessions_root).unwrap() {
+        let dir = dir_entry.unwrap().path();
+        if dir.is_dir() {
+            for f in std::fs::read_dir(dir).unwrap() {
+                let p = f.unwrap().path();
+                if p.extension().is_some_and(|e| e == "jsonl") {
+                    session_files.push(p);
+                }
+            }
+        }
+    }
+    assert_eq!(session_files.len(), 1);
+    let original_jsonl = std::fs::read_to_string(&session_files[0]).unwrap();
+    let patched_jsonl: Vec<String> = original_jsonl
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["type"] == "message"
+                && row["data"]["role"] == "tool"
+                && row["data"]["toolName"] == "run_shell"
+            {
+                row["data"]["snapshotScope"] =
+                    json!({"shell": "ade040dd-7cb0-48ce-87e6-234091e5c123"});
+            }
+            row.to_string()
+        })
+        .collect();
+    std::fs::write(&session_files[0], format!("{}\n", patched_jsonl.join("\n"))).unwrap();
+
+    // Turn 2: Resume disk session in full access mode without mutating workspace files.
+    let (url2, server2) =
+        spawn_mock_responses(vec![sse_done("Optimization plan ready.", 700, 620, 20)]);
+    let out2 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DIMO_CODE_HOME", home.path())
+        .env("DIMO_CODE_API_KEY", "mock-key")
+        .env("DIMO_CODE_BASE_URL", url2)
+        .env("DIMO_CODE_PROVIDER_TYPE", "openai_responses")
+        .env("DIMO_CODE_MODEL", "gpt-6.3-astra")
+        .env("NO_PROXY", "*")
+        .args([
+            "exec",
+            "-c",
+            "--json",
+            "--no-mcp",
+            "--permission-mode",
+            "full",
+            "--allow-project-context",
+            "让你优化，你会怎么优化",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "resumed turn 2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let reqs2 = server2.join().unwrap();
+    assert_eq!(reqs2.len(), 1);
+    let req1_last: Value = serde_json::from_slice(reqs1.last().unwrap()).unwrap();
+    let req2_first: Value = serde_json::from_slice(&reqs2[0]).unwrap();
+    assert_eq!(
+        req1_last["prompt_cache_key"], req2_first["prompt_cache_key"],
+        "resumed disk session must keep identical prompt_cache_key"
+    );
+    let input1 = req1_last["input"].as_array().unwrap();
+    let input2 = req2_first["input"].as_array().unwrap();
+    assert!(
+        input2.starts_with(input1),
+        "resumed disk session must keep exact append-only message prefix"
+    );
+}

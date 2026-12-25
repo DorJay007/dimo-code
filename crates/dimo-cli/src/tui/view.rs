@@ -61,6 +61,8 @@ pub(super) struct ExplorationItem {
 pub(super) struct ExplorationGroup {
     pub entry_index: usize,
     pub started: Instant,
+    pub burst_started: Option<Instant>,
+    pub wall_ms: u64,
     pub items: Vec<ExplorationItem>,
 }
 
@@ -531,7 +533,12 @@ impl Feed {
             }
         } else {
             let err_count = group.items.iter().filter(|it| it.has_error).count();
-            let warn_count = group.items.iter().filter(|it| it.has_warn).count();
+            let warn_count = group
+                .items
+                .iter()
+                .filter(|it| !it.has_error && it.has_warn)
+                .count();
+            let issue_count = err_count + warn_count;
             let (icon, icon_color) = if err_count > 0 {
                 ("✗", theme.error)
             } else if warn_count > 0 {
@@ -540,9 +547,10 @@ impl Feed {
                 ("✓", theme.success)
             };
             let breakdown = format_exploration_breakdown(&group.items);
-            let total_ms: u64 = group.items.iter().map(|it| it.elapsed_ms).sum();
-            let wall_s = if total_ms > 0 {
-                total_ms as f32 / 1000.0
+            let max_item_ms: u64 = group.items.iter().map(|it| it.elapsed_ms).max().unwrap_or(0);
+            let effective_ms = group.wall_ms.max(max_item_ms);
+            let wall_s = if effective_ms > 0 {
+                effective_ms as f32 / 1000.0
             } else {
                 group.started.elapsed().as_secs_f32()
             };
@@ -555,9 +563,9 @@ impl Feed {
             if !breakdown.is_empty() {
                 r.add(&format!("（{breakdown}）"), theme.fg(theme.muted));
             }
-            if err_count + warn_count > 0 {
+            if issue_count > 0 {
                 r.add(
-                    &format!(" · {} 项异常", err_count + warn_count),
+                    &format!(" · {issue_count} 项异常"),
                     theme.fg(theme.warn),
                 );
             }
@@ -636,13 +644,19 @@ impl Feed {
         let entry_idx = if self.can_merge_exploration()
             && let Some(group) = self.active_exploration.as_mut()
         {
+            if group.burst_started.is_none() {
+                group.burst_started = Some(Instant::now());
+            }
             group.items.push(new_item);
             group.entry_index
         } else {
             let idx = self.push_entry(Style::default(), String::new(), None, true);
+            let now = Instant::now();
             self.active_exploration = Some(ExplorationGroup {
                 entry_index: idx,
-                started: Instant::now(),
+                started: now,
+                burst_started: Some(now),
+                wall_ms: 0,
                 items: vec![new_item],
             });
             idx
@@ -675,7 +689,7 @@ impl Feed {
             if let Some((icon, _)) = diag_icon_color(&diag, theme) {
                 item.status_icon = icon;
                 item.has_error = matches!(diag.state, "failed" | "timeout" | "cancelled");
-                item.has_warn = diag.state == "recoverableError" || diag.truncated;
+                item.has_warn = diag.state == "recoverableError";
             }
             if diag.duration_ms > 0 {
                 item.elapsed_ms = diag.duration_ms;
@@ -782,10 +796,14 @@ impl Feed {
         let mut has_warn = status_icon == "⚠";
         if let Some(d) = &diag {
             if let Some((icon, color)) = diag_icon_color(d, theme) {
-                status_icon = icon;
-                status_color = color;
-                has_error = matches!(d.state, "failed" | "timeout" | "cancelled");
-                has_warn = d.state == "recoverableError" || d.truncated;
+                if (!has_error && !has_warn)
+                    || matches!(d.state, "failed" | "timeout" | "cancelled")
+                {
+                    status_icon = icon;
+                    status_color = color;
+                }
+                has_error = has_error || matches!(d.state, "failed" | "timeout" | "cancelled");
+                has_warn = !has_error && (has_warn || d.state == "recoverableError");
             }
             if d.local_cache_hit && !summary_text.contains("本地缓存") {
                 summary_text.push_str("  ·  本地缓存");
@@ -817,6 +835,13 @@ impl Feed {
             item.summary = summary_text;
             item.elapsed_ms = elapsed_ms;
             item.detail_section = detail_section;
+            if !group.items.iter().any(|it| it.running)
+                && let Some(started) = group.burst_started.take()
+            {
+                group.wall_ms = group
+                    .wall_ms
+                    .saturating_add(started.elapsed().as_millis() as u64);
+            }
             let entry_idx = group.entry_index;
             self.render_exploration_group(theme);
             self.tool_entries.insert(cid.to_owned(), entry_idx);
@@ -847,6 +872,8 @@ impl Feed {
             self.active_exploration = Some(ExplorationGroup {
                 entry_index: idx,
                 started: Instant::now(),
+                burst_started: None,
+                wall_ms: 0,
                 items: vec![completed_item],
             });
             idx
@@ -1279,11 +1306,7 @@ impl Feed {
 
 fn diag_icon_color(diag: &ToolDiag, theme: &Theme) -> Option<(&'static str, Color)> {
     match diag.state {
-        "completed" => Some(if diag.truncated {
-            ("⚠", theme.warn)
-        } else {
-            ("✓", theme.success)
-        }),
+        "completed" => Some(("✓", theme.success)),
         "recoverableError" => Some(("⚠", theme.warn)),
         "failed" | "timeout" | "cancelled" => Some(("✗", theme.error)),
         _ => None,
@@ -1902,8 +1925,6 @@ fn summarize_tool(
     let lines = output.lines().count();
     let (icon, color) = if is_json_error {
         ("✗", theme.error)
-    } else if truncated {
-        ("⚠", theme.warn)
     } else {
         ("✓", theme.success)
     };
