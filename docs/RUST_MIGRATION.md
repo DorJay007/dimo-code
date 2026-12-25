@@ -4,7 +4,7 @@
 
 ## Rust 交互终端
 
-已配置本机 zsh 快捷函数时，输入 `dimo` 启动 Rust 交互终端，工作区为当前目录。该函数仅接管无参数交互调用，`dimo` 带参数仍使用原有 Dimo CLI。其他环境可在仓库根目录执行 `cargo run --locked -p dimo-cli`，或构建后运行 `./target/debug/dimo-code`。标准输入、输出都连接终端且未指定 `-p` 或 `--mode` 时进入连续对话。命令行附带的问题会自动发送。供应商配置可用 `./target/debug/dimo-code doctor` 检查。
+在仓库根目录可执行 `cargo run --locked -p dimo-cli`，或构建后运行 `./target/debug/dimo-code`（安装后可直接运行 `dimo-code`）。标准输入、输出都连接终端且未指定 `-p` 或 `--mode` 时进入连续对话。命令行附带的问题会自动发送。供应商配置可用 `dimo-code doctor` 检查。
 
 - 交互默认 `agent`。输入 `/切换` 按 `agent → plan → ask → agent` 轮换，也可用 `/切换 计划`、`/切换 问答`、`/切换 智能体` 或 `/mode ask` 直接指定。切换不重置会话，非 Agent 模式暂停编辑提案。单次调用仍默认 `ask`。
 - `/读取 README.md` 授权读取，`/编辑 README.md` 同时授权读取和提议编辑。`/项目 开启` 允许索引当前工作区并检索片段，`/项目 关闭` 停用。这些新增授权会开启逐轮工具审批。文件名随工具定义发送。授权在当前进程内跨 `/new` 保留，`/清除授权` 停用模型工具，不能撤回已经发送的数据。授权范围变化后含工具历史的会话可能需要 `/new`。
@@ -38,7 +38,7 @@ Unix + OpenAI Compatible / Responses 示例：`cargo run -p dimo-cli -- --no-ses
 
 ask（默认）、plan、agent 的任务提示不同，默认均无工具。单次调用不支持 `--allow-edit`。可重复指定最多 16 个工作区相对路径，每个限 1 MiB UTF-8 独立普通文件，拒绝符号链接。请求前捕获内容，路径随工具定义发送，调用后将所读行发给供应商。除非指定 --no-session，结果随成功会话明文保存；续聊须重新授权并通过版本复核。不要授权敏感文件。--max-turns 包含最终回答，默认取配置 maxTurns 或 40，范围 1–100。取消、超限或工具错误不发布新会话。
 
-参考 Augment 0.906.0 `entry.js` 的 `view` 和 `grep-search` 参数。`view` 可列出两层授权路径，或在文件的闭区间 `[start,end]` 内查看和正则搜索（-1 至末尾）。`grep-search` 默认搜索全部授权快照，支持目录限制及排除优先的 Glob。默认跳过隐藏路径，不读取磁盘 .gitignore；`disable_ignore_files` 不扩大授权。正则默认忽略大小写，前后各 5 行，合并重叠上下文，保留 Hashline。含这两种工具的会话须重新授权完全相同的文件集。
+`view` 可列出两层授权路径，或在文件的闭区间 `[start,end]` 内查看和正则搜索（-1 至末尾）。`grep-search` 默认搜索全部授权快照，支持目录限制及排除优先的 Glob。默认跳过隐藏路径，不读取磁盘 .gitignore；`disable_ignore_files` 不扩大授权。正则默认忽略大小写，前后各 5 行，合并重叠上下文，保留 Hashline。含这两种工具的会话须重新授权完全相同的文件集。
 
 `codebase_search` 在授权快照中按需构建 BM25 内存索引，支持符号加权、驼峰与下划线拆词、`path_prefix` 和 `top_k`（默认 6，最多 12）。`--no-index` 禁用检索，不禁用文件查看。`--workspace-context` 可将授权的 AGENTS.md、CLAUDE.md、DIMO.md、.dimo-code 或 .cursor 下的规则、.dimo-code 或 .agents 下的技能描述和 .dimo-code/memories.md 作为参考随首轮请求发送。不自动扫描目录。
 

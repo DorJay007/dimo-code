@@ -28,7 +28,7 @@ pub async fn run_observed(
 
 `session::Store::list_summaries(&self) -> Result<Vec<session::SessionSummary>>` 返回本工作区按修改时间倒序的 `id: String, title: String, updated_at: String, message_count: usize`。标题取首条非空用户输入，去控制字符、最多 80 字符；`updated_at` 为 UTC RFC 3339。跳过不可读、损坏和工作区不匹配的条目。同步读取历史，长会话列表请放在阻塞任务中；标题可能含用户文本，不应上传。
 
-本地回归：`CARGO_TARGET_DIR=target/worker-codex cargo test --locked -p dimo-core --test relay`。模拟中转不使用真实凭据。真实中转的断连原因、账单及缓存转发仍需对照现场 requestId 和连续请求的供应商用量，不可用本地命中推断。
+真实中转的断连原因、账单及缓存转发需对照现场 requestId 和连续请求的供应商用量，不可仅凭本地命中推断。
 
 ## 可选扩展旁路（不增加 v1 变体）
 

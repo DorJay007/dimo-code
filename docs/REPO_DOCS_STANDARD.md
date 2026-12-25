@@ -76,7 +76,7 @@ Dimo 的 `README.md` / `README.zh-CN.md` 之所以清爽美观，核心在于**�
 | `docs/guides/` | 部署、使用、排障操作手册 | `kebab-case.md` | 只保留当前有效步骤，不留历史调试流水账 |
 | `docs/readme/` | README 引用的高清静态 SVG 架构图与流程图 | `kebab-case.svg` | 仅放视觉资源文件 |
 
-> **什么不应该提交进 `docs/`**：已完成的实施计划、临时 Todo、单次审查流水账、截图堆砌或本机绝对路径。功能上线后，只把长期有效的契约沉淀到 `ARCHITECTURE.md` / `specs/` / `adr/`，并清理临时文档。
+> **什么不应该提交进 `docs/`**：已完成的实施计划、临时 Todo、单次审查流水账、截图堆砌或绝对路径。功能上线后，只把长期有效的契约沉淀到 `ARCHITECTURE.md` / `specs/` / `adr/`，并清理临时文档。
 
 ---
 

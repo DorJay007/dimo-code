@@ -192,7 +192,6 @@ cargo build --release --bin dimo-code
 ```
 
 - Architecture: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
-- Context Management: [`docs/AUGMENT_CONTEXT_MANAGEMENT.md`](./docs/AUGMENT_CONTEXT_MANAGEMENT.md)
 - Local Engine & Transactions: [`docs/LOCAL_ENGINE.md`](./docs/LOCAL_ENGINE.md) · [`docs/TRANSACTIONS.md`](./docs/TRANSACTIONS.md)
 - Core Events & Migration Notes: [`docs/CORE_EVENTS.md`](./docs/CORE_EVENTS.md) · [`docs/RUST_MIGRATION.md`](./docs/RUST_MIGRATION.md)
 

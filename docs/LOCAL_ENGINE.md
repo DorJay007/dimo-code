@@ -1,19 +1,18 @@
 # Rust 本地项目检索（Unix 预览）
 
-`cargo build --release --locked` 后在项目根目录运行。以下命令扫描当前目录、写入本地缓存，不需要 BYOK，也不调用 Augment 或下载模型：
+`cargo build --release --locked` 后在项目根目录运行。以下命令扫描当前目录、写入本地缓存，无需 BYOK 或下载模型：
 
 ```sh
 bin=./target/release/dimo-code
 "$bin" index status
 "$bin" index search '会话压缩功能'
 "$bin" index graph compactMessages
-"$bin" index eval bench/context.json
 "$bin" index watch
 ```
 
 `status` 和 `refresh` 都会核对磁盘，`rebuild` 忽略已有缓存。`watch` 持续监听，Ctrl+C 退出。已知文件改动按路径和内容哈希更新语法、BM25 倒排及关联符号；语义检索复用已有向量，仅重建受影响的路径分片。新增、删除、忽略规则、目录变化或监听异常可能触发目录对账，发送前仍有元数据核对。多个进程不共享内存，缓存原子替换但不合并并发写入。
 
-默认 `--rank hybrid` 融合 BM25、路径、符号与调用关系，并对部分中文术语扩词。Tree-sitter 支持 Rust、JS、TS、Python、Go、Java、C、C++，其他文本按行分块。图关系仅为同名候选，不做类型解析。`--rank bm25` 可单测词法排序。可将 `DIMO_EMBED_MODEL` 指向可信本地 Model2Vec 目录的绝对路径（tokenizer.json、model.safetensors、config.json），启用 HNSW 和 `--rank vector`。检查 `index.semantic`，模型不可用时混合检索仍可用。评测输入是 `[问题, 相对路径]` 数组，须在索引范围外；本仓库用 `.dimoignore` 排除评测文件。十条样例仅用于回归，非独立质量基准。
+默认 `--rank hybrid` 融合 BM25、路径、符号与调用关系，并对部分中文术语扩词。Tree-sitter 支持 Rust、JS、TS、Python、Go、Java、C、C++，其他文本按行分块。图关系仅为同名候选，不做类型解析。`--rank bm25` 可单测词法排序。可将 `DIMO_EMBED_MODEL` 指向可信本地 Model2Vec 目录的绝对路径（tokenizer.json、model.safetensors、config.json），启用 HNSW 和 `--rank vector`。检查 `index.semantic`，模型不可用时混合检索仍可用。
 
 **授权范围**：交互终端在普通项目目录默认允许 `list_files` 和 `read_file` 从过滤后的索引列出路径、分页读取原文。项目调用按需扫描并自动向模型发送结果，可用 `--confirm-tools` 改为逐轮审批。单次调用不自动启用项目工具：`--allow-read` 仅授权指定快照；`--allow-project-context` 独立授权项目检索，允许模型多次索取路径、片段和符号关系，可能覆盖整个小文件，包括运行中新建的文件，但不提供这两个交互工具。项目查询前重新核对磁盘，`--context-window` 用于估算工具返回预算和模型请求体上限。
 

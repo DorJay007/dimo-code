@@ -87,7 +87,7 @@ export DIMO_CODE_PROVIDER_TYPE="openai_responses"
 # 方式二：标准供应商环境变量（自动识别）
 export OPENAI_API_KEY="your-key"      # 或 ANTHROPIC_API_KEY / GEMINI_API_KEY
 
-# 检查配置、可用模型与 Prompt Cache 实测
+# 检查配置、可用模型与 Prompt Cache 探测
 dimo-code config show
 dimo-code models
 dimo-code doctor
@@ -192,7 +192,6 @@ cargo build --release --bin dimo-code
 ```
 
 - 架构说明：[**`docs/ARCHITECTURE.md`**](./docs/ARCHITECTURE.md)
-- 上下文工程设计：[**`docs/AUGMENT_CONTEXT_MANAGEMENT.md`**](./docs/AUGMENT_CONTEXT_MANAGEMENT.md)
 - 本地引擎与文件事务：[**`docs/LOCAL_ENGINE.md`**](./docs/LOCAL_ENGINE.md) · [**`docs/TRANSACTIONS.md`**](./docs/TRANSACTIONS.md)
 - 核心事件与 Rust 迁移记录：[**`docs/CORE_EVENTS.md`**](./docs/CORE_EVENTS.md) · [**`docs/RUST_MIGRATION.md`**](./docs/RUST_MIGRATION.md)
 
