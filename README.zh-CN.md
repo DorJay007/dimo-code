@@ -374,34 +374,19 @@ dimo-code exec --continue \
 
 整个项目由两个零 `unsafe`（`#![forbid(unsafe_code)]`）的 Rust Crate 构成，`dimo-cli` 单向依赖 `dimo-core`，核心引擎通过类型化事件回调输出，与终端界面彻底解耦：
 
-```text
-+-----------------------------------------------------------------------------+
-|                            crates/dimo-cli                                  |
-|  +------------------+   +-----------------------+   +--------------------+  |
-|  | Clap CLI & Cmds  |   | Ratatui Native TUI    |   | Headless `exec`    |  |
-|  | (config/doctor/  |   | (slash cmds, diff/v,  |   | (JSONL events,     |  |
-|  |  index/mcp/txn)  |   |  4-tier approval)     |   |  workflow/budget)  |  |
-|  +--------+---------+   +-----------+-----------+   +---------+----------+  |
-+-----------|-------------------------|-------------------------|-------------+
-            |                         v                         |
-+-----------|---------------------------------------------------|-------------+
-|           v                 crates/dimo-core                  v             |
-|  +-----------------------------------------------------------------------+  |
-|  | runtime : Append-Only Cache · PrefixDiffGuard · Transport Retry       |  |
-|  |           3-Tier Ingress · ObservationStore · Watermark Compaction    |  |
-|  |           HandoffCapsule · ModelRouter · Subagents · Workflow/Budget  |  |
-|  +-----------------------------------------------------------------------+  |
-|  +------------------+  +-------------------+  +--------------------------+  |
-|  | tools            |  | transaction       |  | ecosystem & state        |  |
-|  | - Tree-sitter    |  | - Pre-commit AST  |  | - config (4-protocol)    |  |
-|  | - BM25 + Vector  |  |   syntax guard    |  | - mcp (pure-Rust stdio)  |  |
-|  | - code-graph     |  | - Atomic staging  |  | - skills (SKILL.md)      |  |
-|  | - Git / Shell    |  | - undo/redo/recov |  | - memory_store / session |  |
-|  +------------------+  +-------------------+  +--------------------------+  |
-+-----------------------------------------------------------------------------+
-```
+<p align="center">
+  <img src="./docs/assets/architecture-zh.svg" alt="Dimo Code v2.0.0 纯 Rust 模块化架构图" width="100%" />
+</p>
 
-### 5.2 关键工程设计
+### 5.2 上下文与缓存生命周期
+
+在常规多轮交互中，工具输出依次经过 **RTK 规则降噪**、**纯 Rust 本地结构蒸馏（`<1ms`，原文归档至 `ObservationStore`）**、**`LoopGuard` 重复调用拦截**、**Append-Only 历史追加**与 **`PrefixDiffGuard` 分段哈希校验**；仅在触及上下文水位上限或里程碑节点时，才触发两阶段批量冷凝或导出 `/handoff` 胶囊：
+
+<p align="center">
+  <img src="./docs/assets/context-lifecycle-zh.svg" alt="Dimo Code 上下文与缓存生命周期状态机图" width="100%" />
+</p>
+
+#### 关键工程设计
 
 1. **Append-Only 多轮缓存与稳前缀引擎**
    - 两次冷凝之间严格保持消息前缀 Append-Only 追加不改写，配合 `PrefixDiffGuard` 校验前缀一致性与稳定 `cache_session_id`，降低多轮对话中的缓存失效抖动。
@@ -421,6 +406,14 @@ dimo-code exec --continue \
    - **纯 Rust stdio MCP 客户端**：自动合并 `cli-config.json` 与项目级 `.dimo/mcp.json` / `.dimo-code/mcp.json`，对工具 JSON Schema 执行确定性字典序键排序以维持请求前缀稳定。
    - **渐进式技能与长期记忆**：按需通过 `load_skill` 加载 `SKILL.md` 技能说明，仅在启动时注入轻量目录索引与记忆快照，避免会话中途改写系统前缀。
    - **并行只读探索与工作流闭环**：支持 `delegate_explore` 并发只读探索（可独立配置 `--subagent-model`），并内置 `Plan -> Execute -> Verify` 状态机与预算护栏。
+
+### 5.3 Dimo v2 vs Dimo 1.2.0 实测数据
+
+在同模型、同 50 题公开多语言基准（Python / Go / Rust）与 3 题多轮缓存压测（合计 **170 次真实上游请求**）的配对复测中，纯 Rust v2 引擎在前缀一致性、多轮缓存命中率、Token 消耗与本地开销上均取得显著改善：
+
+<p align="center">
+  <img src="./docs/assets/benchmark-v2-zh.svg" alt="Dimo v2 vs Dimo 1.2.0 真实复测数据看板" width="100%" />
+</p>
 
 ---
 
