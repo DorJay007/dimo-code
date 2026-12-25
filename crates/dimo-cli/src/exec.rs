@@ -10,8 +10,10 @@ use dimo_core::{
         RequestError, SubagentConfig, Turn, Usage, VerifyConfig, WorkflowSnapshot,
     },
     session::{Store, new_id},
-    tools::{Mode, Policy, ProposalDecision, post_edit::PostEditCheckConfig, shell},
+    tools::{Mode, Policy, post_edit::PostEditCheckConfig, shell},
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use dimo_core::tools::ProposalDecision;
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Read, Write},
