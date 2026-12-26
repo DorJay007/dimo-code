@@ -695,19 +695,41 @@ pub(crate) fn stage1_mask_observations(
             .map(|(_, t)| t.clone())
             .or_else(|| row["snapshotScope"]["path"].as_str().map(str::to_owned))
             .unwrap_or_default();
-        let version = row["snapshotScope"]["version"]
+        let full_version = row["snapshotScope"]["version"]
             .as_str()
-            .or_else(|| row["fileRevision"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                if !target.is_empty() && matches!(tool_name.as_str(), "read" | "read_file") {
+                    policy.current_file_version(&target)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| row["fileRevision"].as_str().map(str::to_owned));
+        let version = full_version
+            .as_deref()
             .map(|v| v[..v.len().min(16)].to_owned());
 
+        // For `read_file` JSON envelopes, unwrap the multiline `text` before archiving so
+        // `read_observation(line_range)` slices real source lines with `line#hash|` anchors.
+        let unwrapped_file_text = if matches!(tool_name.as_str(), "read" | "read_file") {
+            serde_json::from_str::<Value>(content)
+                .ok()
+                .filter(|v| v["total_bytes"].is_u64())
+                .and_then(|v| v["text"].as_str().map(str::to_owned))
+        } else {
+            None
+        };
+        let archive_body = unwrapped_file_text.as_deref().unwrap_or(content);
+
         let obs_id = obs_store.put(
-            content,
+            archive_body,
             ObservationMeta {
                 tool: tool_name.clone(),
                 target: target.clone(),
-                version: version.clone(),
-                bytes: content.len(),
-                lines: content.lines().count(),
+                version: full_version,
+                bytes: archive_body.len(),
+                lines: archive_body.lines().count(),
             },
         );
 

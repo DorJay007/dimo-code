@@ -36,6 +36,20 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// Default half-window (lines before and after target) for edit-failure anchored snippets.
+pub(super) const ANCHOR_SNIPPET_RADIUS: usize = 20;
+const ANCHOR_SNIPPET_MAX_BYTES: usize = 4096;
+
+fn format_anchor_row(idx: usize, line: &str) -> String {
+    let line_no = idx + 1;
+    let clipped = if line.len() > 160 {
+        format!("{}…", &line[..line.floor_char_boundary(160)])
+    } else {
+        line.to_owned()
+    };
+    format!("{line_no}#{}| {clipped}\n", hash(line))
+}
+
 pub(super) fn format_anchor_snippet(
     lines: &[&str],
     center_zero_based: usize,
@@ -45,26 +59,51 @@ pub(super) fn format_anchor_snippet(
         return None;
     }
     let clamped = center_zero_based.min(lines.len() - 1);
-    let start = clamped.saturating_sub(radius);
-    let end = (clamped + radius).min(lines.len() - 1);
-    let mut out = String::new();
-    for (idx, line) in lines[start..=end].iter().enumerate() {
-        let line_no = start + idx + 1;
-        let clipped = if line.len() > 140 {
-            format!("{}…", &line[..line.floor_char_boundary(140)])
-        } else {
-            (*line).to_owned()
-        };
-        let row = format!("{line_no}#{}| {clipped}\n", hash(line));
-        if out.len() + row.len() > 640 {
+    let mut start = clamped;
+    let mut end = clamped;
+    let mut total_bytes = format_anchor_row(clamped, lines[clamped]).len();
+    for _ in 0..radius {
+        let mut expanded = false;
+        if start > 0 {
+            let cand_len = format_anchor_row(start - 1, lines[start - 1]).len();
+            if total_bytes + cand_len <= ANCHOR_SNIPPET_MAX_BYTES {
+                start -= 1;
+                total_bytes += cand_len;
+                expanded = true;
+            }
+        }
+        if end + 1 < lines.len() {
+            let cand_len = format_anchor_row(end + 1, lines[end + 1]).len();
+            if total_bytes + cand_len <= ANCHOR_SNIPPET_MAX_BYTES {
+                end += 1;
+                total_bytes += cand_len;
+                expanded = true;
+            }
+        }
+        if !expanded {
             break;
         }
-        out.push_str(&row);
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for (offset, line) in lines[start..=end].iter().enumerate() {
+        out.push_str(&format_anchor_row(start + offset, line));
     }
     if out.ends_with('\n') {
         out.pop();
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn extract_line_hint(label: &str) -> Option<usize> {
+    let mut digits = String::new();
+    for ch in label.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)
 }
 
 fn normalize_ws(line: &str) -> String {
@@ -185,22 +224,48 @@ struct AnchorEdit {
     content: Option<String>,
 }
 
-fn anchor(lines: &[&str], label: &str) -> Result<usize> {
-    let (number, expected) = label
-        .split_once('#')
-        .ok_or_else(|| EditError::simple("invalid_anchor", "需要 行号#哈希"))?;
-    let index = number
-        .parse::<usize>()
-        .map_err(|_| EditError::simple("invalid_anchor", "需要 行号#哈希"))?
-        .checked_sub(1)
-        .ok_or_else(|| EditError::simple("anchor_out_of_range", "行号从 1 开始"))?;
+fn invalid_anchor_error(lines: &[&str], label: &str, content_hint: Option<&str>) -> EditError {
+    let mut err = EditError::simple("invalid_anchor", "需要 行号#哈希");
+    if !lines.is_empty() {
+        let center = extract_line_hint(label)
+            .map(|ln| ln.saturating_sub(1))
+            .or_else(|| content_hint.and_then(|c| find_closest_line(lines, c)))
+            .unwrap_or(0)
+            .min(lines.len() - 1);
+        err.closest_line = Some(center + 1);
+        err.snippet = format_anchor_snippet(lines, center, ANCHOR_SNIPPET_RADIUS);
+    }
+    err.suggestion = Some(
+        "文件未写入。锚点必须使用 行号#哈希 格式，可直接使用上方 snippet 中的 行号#哈希 重新提交最小差量编辑，或先 read_file(anchors=true)。",
+    );
+    err
+}
+
+fn anchor(lines: &[&str], label: &str, content_hint: Option<&str>) -> Result<usize> {
+    let Some((number, expected)) = label.split_once('#') else {
+        return Err(invalid_anchor_error(lines, label, content_hint).into());
+    };
+    let Ok(parsed_line) = number.parse::<usize>() else {
+        return Err(invalid_anchor_error(lines, label, content_hint).into());
+    };
+    let Some(index) = parsed_line.checked_sub(1) else {
+        let mut err = EditError::simple("anchor_out_of_range", "行号从 1 开始");
+        if !lines.is_empty() {
+            err.closest_line = Some(1);
+            err.snippet = format_anchor_snippet(lines, 0, ANCHOR_SNIPPET_RADIUS);
+        }
+        err.suggestion = Some(
+            "文件未写入。行号从 1 开始，可直接使用上方 snippet 中的 行号#哈希 重新提交最小差量编辑。",
+        );
+        return Err(err.into());
+    };
     let Some(line) = lines.get(index) else {
         let mut err = EditError::simple("anchor_out_of_range", "锚点超出文件范围");
         err.closest_line = Some(lines.len());
         err.snippet = if lines.is_empty() {
             None
         } else {
-            format_anchor_snippet(lines, lines.len() - 1, 1)
+            format_anchor_snippet(lines, lines.len() - 1, ANCHOR_SNIPPET_RADIUS)
         };
         err.suggestion = Some(
             "文件未写入。锚点行号超出总行数，请先 read_file（或 read）或使用 snippet 中的有效行号#哈希。",
@@ -210,7 +275,7 @@ fn anchor(lines: &[&str], label: &str) -> Result<usize> {
     if hash(line) != expected {
         let mut err = EditError::simple("stale_anchor", format!("第 {} 行锚点已失效", index + 1));
         err.closest_line = Some(index + 1);
-        err.snippet = format_anchor_snippet(lines, index, 2);
+        err.snippet = format_anchor_snippet(lines, index, ANCHOR_SNIPPET_RADIUS);
         err.suggestion = Some(
             "文件未写入。请先 read_file（或 read）核对变更，或直接使用上方 snippet 中最新的 行号#哈希 提交最小差量编辑。",
         );
@@ -247,7 +312,7 @@ impl Edit {
                 if let Some(ws_idx) = find_whitespace_match(&lines, old) {
                     let mut err = EditError::simple("whitespace_mismatch", "未找到原文");
                     err.closest_line = Some(ws_idx + 1);
-                    err.snippet = format_anchor_snippet(&lines, ws_idx, 2);
+                    err.snippet = format_anchor_snippet(&lines, ws_idx, ANCHOR_SNIPPET_RADIUS);
                     err.suggestion = Some(
                         "文件未写入。检测到空白/缩进或换行差异（whitespace_mismatch），请先 read_file（或 read）或直接用上方 snippet 的精确缩进/行锚点提交最小差量编辑。",
                     );
@@ -256,7 +321,9 @@ impl Edit {
                 let mut err = EditError::simple("not_found", "未找到原文");
                 if let Some(closest) = find_closest_line(&lines, old) {
                     err.closest_line = Some(closest + 1);
-                    err.snippet = format_anchor_snippet(&lines, closest, 2);
+                    err.snippet = format_anchor_snippet(&lines, closest, ANCHOR_SNIPPET_RADIUS);
+                } else if !lines.is_empty() {
+                    err.snippet = format_anchor_snippet(&lines, 0, ANCHOR_SNIPPET_RADIUS);
                 }
                 err.suggestion = Some(
                     "文件未写入。请先 read_file（或 read）核对目标行（或使用上方 closest_line/snippet 行锚点），再提交最小差量编辑。",
@@ -270,7 +337,11 @@ impl Edit {
                 err.match_count = Some(count);
                 err.closest_line = match_lines.first().copied();
                 if let Some(&first_line) = match_lines.first() {
-                    err.snippet = format_anchor_snippet(&lines, first_line.saturating_sub(1), 1);
+                    err.snippet = format_anchor_snippet(
+                        &lines,
+                        first_line.saturating_sub(1),
+                        ANCHOR_SNIPPET_RADIUS,
+                    );
                 }
                 err.match_lines = Some(match_lines);
                 err.suggestion = Some(
@@ -300,17 +371,17 @@ impl Edit {
         let lines: Vec<_> = source.lines().collect();
         let mut ranges = Vec::new();
         for edit in edits {
-            let start = anchor(&lines, &edit.start_anchor)?;
+            let start = anchor(&lines, &edit.start_anchor, edit.content.as_deref())?;
             let end = edit
                 .end_anchor
                 .as_deref()
-                .map(|label| anchor(&lines, label))
+                .map(|label| anchor(&lines, label, edit.content.as_deref()))
                 .transpose()?
                 .unwrap_or(start);
             if end < start {
                 let mut err = EditError::simple("anchor_inverted", "锚点范围倒置");
                 err.closest_line = Some(start + 1);
-                err.snippet = format_anchor_snippet(&lines, start, 1);
+                err.snippet = format_anchor_snippet(&lines, start, ANCHOR_SNIPPET_RADIUS);
                 return Err(err.into());
             }
             ranges.push((start, end, edit));
@@ -319,7 +390,7 @@ impl Edit {
         if let Some(pair) = ranges.windows(2).find(|pair| pair[0].1 >= pair[1].0) {
             let mut err = EditError::simple("anchor_overlap", "锚点范围重叠");
             err.closest_line = Some(pair[1].0 + 1);
-            err.snippet = format_anchor_snippet(&lines, pair[1].0, 1);
+            err.snippet = format_anchor_snippet(&lines, pair[1].0, ANCHOR_SNIPPET_RADIUS);
             return Err(err.into());
         }
         let mut result = Vec::new();
