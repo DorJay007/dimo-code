@@ -380,6 +380,29 @@ pub(crate) fn distill_sync(
         digest["next_offset"] = parsed["next_offset"].clone();
         if parsed["anchors"] == true {
             digest["anchors"] = json!(true);
+            let mut first_anchor_line: Option<usize> = None;
+            let mut last_anchor_line: Option<usize> = None;
+            for line in text.lines() {
+                if let Some((prefix, _)) = line.split_once("| ")
+                    && let Some((num, hash)) = prefix.split_once('#')
+                    && hash.len() == 2
+                    && let Ok(n) = num.parse::<usize>()
+                {
+                    if first_anchor_line.is_none() {
+                        first_anchor_line = Some(n);
+                    }
+                    last_anchor_line = Some(n);
+                }
+            }
+            if let Some(first) = first_anchor_line {
+                digest["firstLine"] = json!(first);
+            }
+            if let Some(last) = last_anchor_line {
+                digest["lastLine"] = json!(last);
+            }
+            digest["hint"] = json!(
+                "Archived lossless file content WITH exact `line#hash|` anchors. Call read_observation(id, line_range=[start, end] or pattern=\"...\") to retrieve exact `line#hash|` anchors for propose_edits."
+            );
         }
         digest.to_string()
     } else if looks_like_build_or_test(tool_name, &working) {

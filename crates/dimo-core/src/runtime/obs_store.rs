@@ -143,7 +143,26 @@ impl ObservationStore {
         let total_bytes = raw.len();
         let all_lines: Vec<&str> = raw.lines().collect();
         let total_lines = all_lines.len();
-        if total_lines == 0 || start_line > total_lines {
+        let parse_anchor_line = |line: &str| -> Option<usize> {
+            let (prefix, _) = line.split_once("| ")?;
+            let (num, hash) = prefix.split_once('#')?;
+            if hash.len() == 2 && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                num.parse::<usize>().ok()
+            } else {
+                None
+            }
+        };
+        let first_anchor = all_lines
+            .iter()
+            .take(4)
+            .find_map(|line| parse_anchor_line(line));
+        // When an anchored read_file chunk starts past file line 1 (e.g. offset > 0 starting at L446)
+        // and the caller asks for `line_range: [446, 515]`, map file line numbers cleanly onto the
+        // chunk instead of returning lines 891..960.
+        let use_file_line_range = first_anchor.is_some_and(|first| {
+            first > 1 && line_range.is_some_and(|(s, _)| s >= first)
+        });
+        if total_lines == 0 || (!use_file_line_range && start_line > total_lines) {
             return Ok(json!({
                 "id": id,
                 "offset": start_line,
@@ -155,7 +174,16 @@ impl ObservationStore {
             }));
         }
 
-        let effective_end = end_line.map_or(total_lines, |e| e.min(total_lines));
+        let effective_end = if use_file_line_range {
+            total_lines
+        } else {
+            end_line.map_or(total_lines, |e| e.min(total_lines))
+        };
+        let iter_skip = if use_file_line_range {
+            0
+        } else {
+            start_line - 1
+        };
         let compiled_regex = pattern
             .filter(|p| !p.is_empty())
             .and_then(|p| {
@@ -173,15 +201,30 @@ impl ObservationStore {
         let mut text = String::new();
         let mut returned = 0usize;
         let mut matched_lines = 0usize;
-        let mut last_scanned = start_line - 1;
+        let mut last_scanned = if use_file_line_range { 0 } else { start_line - 1 };
         let mut hit_cap = false;
 
         for (idx, line) in all_lines
             .iter()
             .enumerate()
             .take(effective_end)
-            .skip(start_line - 1)
+            .skip(iter_skip)
         {
+            if use_file_line_range
+                && let Some((req_start, req_end)) = line_range
+            {
+                let Some(file_ln) = parse_anchor_line(line) else {
+                    last_scanned = idx + 1;
+                    continue;
+                };
+                if file_ln < req_start {
+                    last_scanned = idx + 1;
+                    continue;
+                }
+                if file_ln > req_end {
+                    break;
+                }
+            }
             if has_pattern {
                 let matched = if let Some(ref re) = compiled_regex {
                     re.is_match(line)
@@ -204,7 +247,12 @@ impl ObservationStore {
                 hit_cap = true;
                 break;
             }
-            let formatted = format!("{}| {}\n", idx + 1, line);
+            // Avoid double-prefixing lines that already carry exact `line#hash| ` anchors.
+            let formatted = if parse_anchor_line(line).is_some() {
+                format!("{line}\n")
+            } else {
+                format!("{}| {}\n", idx + 1, line)
+            };
             if !text.is_empty() && text.len() + formatted.len() > MAX_SLICE_BYTES {
                 hit_cap = true;
                 break;
@@ -506,6 +554,30 @@ mod tests {
             arguments: json!({"id": id, "line_range": [30, 10]}),
         };
         assert!(validate(&bad_call).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_observation_maps_file_line_range_and_avoids_double_anchor_prefix() -> Result<()> {
+        let store = ObservationStore::new_memory();
+        // Simulate an anchored read_file chunk starting at file line 446 (offset > 0)
+        let chunk = [
+            "446#31| async fn run_relay_control_loop(",
+            "447#qy|     ws_stream: WebSocketStream,",
+            "448#b5|     state: Arc<HostRuntimeState>,",
+            "449#gh|     reply_tx: mpsc::UnboundedSender<String>,",
+            "450#7n| ) {",
+        ]
+        .join("\n");
+        let id = store.put(&chunk, ObservationMeta::default());
+        let sliced = store.read_filtered(&id, 1, 200, Some((446, 449)), None)?;
+        assert_eq!(sliced["linesReturned"], 4);
+        let text = sliced["text"].as_str().unwrap();
+        assert!(text.contains("446#31| async fn run_relay_control_loop("));
+        assert!(text.contains("449#gh|     reply_tx: mpsc::UnboundedSender<String>,"));
+        assert!(!text.contains("450#7n|"));
+        // Must NOT emit confusing double line prefixes like `1| 446#31|`
+        assert!(!text.contains("1| 446#31|"), "double prefix leaked: {text}");
         Ok(())
     }
 }

@@ -589,6 +589,7 @@ impl Feed {
         self.finish_thinking(theme);
         let brief = tool_brief(args);
         let is_shell = is_shell_tool(name);
+        let is_edit = is_edit_tool(name);
 
         if is_shell {
             let mut r = Rich::new(false);
@@ -620,6 +621,38 @@ impl Feed {
                     name: name.to_owned(),
                     brief,
                     is_shell: true,
+                },
+            );
+            return;
+        }
+
+        if is_edit {
+            let mut r = Rich::new(false);
+            r.add("  ▸ ", theme.fg(theme.muted));
+            r.add("⠋ ", theme.fg(theme.accent).add_modifier(Modifier::BOLD));
+            r.add(name, theme.fg(theme.text));
+            if !brief.is_empty() {
+                r.add(&format!("  {brief}"), theme.fg(theme.muted));
+            }
+            let idx = self.push_entry(
+                Style::default(),
+                std::mem::take(&mut r.text),
+                Some(r),
+                true,
+            );
+            let params = serde_json::to_string_pretty(args).unwrap_or_default();
+            self.details.items.insert(
+                idx,
+                Detail::activity(name, &format!("调用参数\n{params}\n\n状态\n校验中…")),
+            );
+            self.active_tools.insert(
+                call_id.to_owned(),
+                ActiveTool {
+                    entry_index: idx,
+                    started: Instant::now(),
+                    name: name.to_owned(),
+                    brief,
+                    is_shell: false,
                 },
             );
             return;
@@ -786,6 +819,41 @@ impl Feed {
                 self.tool_entries.insert(id.to_owned(), final_idx);
             }
             return reduction;
+        }
+
+        // === Standalone Edit / File Lifecycle Tool Line (never folded into exploration) ===
+        if is_edit_tool(name) {
+            let (status_icon, status_color, summary_text, display_output) =
+                summarize_tool(name, &brief, output, theme);
+            let mut r = Rich::new(false);
+            r.add("  ▸ ", theme.fg(theme.muted));
+            r.add(
+                &format!("{status_icon} "),
+                theme.fg(status_color).add_modifier(Modifier::BOLD),
+            );
+            r.add(name, theme.fg(theme.text));
+            if !summary_text.is_empty() {
+                r.add(&format!("  {summary_text}"), theme.fg(theme.muted));
+            }
+            let text = std::mem::take(&mut r.text);
+            let parameters = serde_json::to_string_pretty(args).unwrap_or_default();
+            let detail = Detail::activity(
+                name,
+                &format!("调用参数\n{parameters}\n\n返回内容\n{display_output}"),
+            );
+            let final_idx = if let Some(running) = active {
+                self.replace_entry(running.entry_index, Style::default(), text, Some(r));
+                self.details.items.insert(running.entry_index, detail);
+                running.entry_index
+            } else {
+                let idx = self.push_entry(Style::default(), text, Some(r), true);
+                self.details.items.insert(idx, detail);
+                idx
+            };
+            if let Some(id) = call_id {
+                self.tool_entries.insert(id.to_owned(), final_idx);
+            }
+            return None;
         }
 
         // === Exploration / Read / Search / Code Skeleton Tool (folded single line!) ===
@@ -1320,9 +1388,16 @@ pub(super) fn is_shell_tool(name: &str) -> bool {
     )
 }
 
+pub(super) fn is_edit_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "propose_edits" | "create_file" | "delete_file" | "rename_file"
+    )
+}
+
 fn classify_exploration(name: &str) -> ExplorationCategory {
     match name {
-        "read" | "read_file" | "view" | "output_slice" | "history_slice" => {
+        "read" | "read_file" | "read_observation" | "view" | "output_slice" | "history_slice" => {
             ExplorationCategory::Read
         }
         "list_files" => ExplorationCategory::List,
@@ -1692,6 +1767,17 @@ fn parse_shell_header_line(output: &str) -> Option<ShellHeaderMeta> {
 }
 
 fn tool_brief(args: &serde_json::Value) -> String {
+    if let Some(first_path) = args["changes"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|item| item["path"].as_str())
+    {
+        return first_path
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(52)
+            .collect();
+    }
     [
         "command",
         "cmd",
@@ -1713,6 +1799,16 @@ fn tool_brief(args: &serde_json::Value) -> String {
     .chars()
     .take(52)
     .collect()
+}
+
+#[cfg(test)]
+pub(super) fn summarize_tool_for_test(
+    name: &str,
+    brief: &str,
+    output: &str,
+    theme: &Theme,
+) -> String {
+    summarize_tool(name, brief, output, theme).2
 }
 
 fn summarize_tool(
@@ -1774,24 +1870,76 @@ fn summarize_tool(
 
     if name == "read_file"
         && let Some(page) = &parsed
-        && let Some(total) = page["total_bytes"].as_u64()
     {
-        if let Some(start) = page["offset"].as_u64() {
-            let text = page["text"].as_str().unwrap_or(output);
-            let end = page["next_offset"].as_u64().unwrap_or(total);
-            let lines = text.lines().count();
-            let mut summary = format!("{brief}  ·  {lines} 行  ·  {end}/{total} B");
-            let (icon, color) = if let Some(req) = page["requested_offset"].as_u64() {
-                summary.push_str(&format!("  ·  偏移校正 {req}→{start}"));
-                ("⚠", theme.warn)
+        if page["deduplicated"] == true {
+            let summary = if let Some(obs_id) = page["obs_id"].as_str() {
+                format!("{brief}  ·  未变更复用 ({obs_id})")
             } else {
-                ("✓", theme.success)
+                format!("{brief}  ·  未变更复用")
             };
-            return (icon, color, summary, text.to_owned());
-        } else if is_json_error {
-            let summary = format!("{brief}  ·  已超出文件末尾（共 {total} B）");
-            return ("⚠", theme.warn, summary, output.to_owned());
+            return ("✓", theme.success, summary, output.to_owned());
         }
+        if let Some(total) = page["total_bytes"].as_u64() {
+            if let Some(start) = page["offset"].as_u64() {
+                let end = page["next_offset"].as_u64().unwrap_or(total);
+                if page["distilled"] == true {
+                    let lines = page["rawLines"].as_u64().unwrap_or(0);
+                    let obs_id = page["obs_id"].as_str().unwrap_or_default();
+                    let mut summary = format!("{brief}  ·  {lines} 行  ·  {end}/{total} B");
+                    if !obs_id.is_empty() {
+                        summary.push_str(&format!("  ·  {obs_id}"));
+                    }
+                    let mut detail = String::new();
+                    if !obs_id.is_empty() {
+                        detail.push_str(&format!("归档句柄：{obs_id}（{lines} 行，{total} B）\n"));
+                    }
+                    if let Some(skeleton) = page["astSkeleton"].as_array() {
+                        detail.push_str("\n代码骨架：\n");
+                        for item in skeleton {
+                            if let Some(s) = item.as_str() {
+                                detail.push_str("  ");
+                                detail.push_str(s);
+                                detail.push('\n');
+                            }
+                        }
+                    } else {
+                        detail.push_str(output);
+                    }
+                    return ("✓", theme.success, summary, detail);
+                }
+                let text = page["text"].as_str().unwrap_or(output);
+                let lines = text.lines().count();
+                let mut summary = format!("{brief}  ·  {lines} 行  ·  {end}/{total} B");
+                if let Some(req) = page["requested_offset"].as_u64() {
+                    summary.push_str(&format!("  ·  偏移对齐 {req}→{start}"));
+                }
+                return ("✓", theme.success, summary, text.to_owned());
+            } else if is_json_error {
+                let summary = format!("{brief}  ·  已超出文件末尾（共 {total} B）");
+                return ("⚠", theme.warn, summary, output.to_owned());
+            }
+        }
+    }
+
+    if name == "read_observation"
+        && let Some(v) = &parsed
+        && let Some(returned) = v["linesReturned"].as_u64()
+    {
+        let text = v["text"].as_str().unwrap_or(output);
+        let summary = if let Some(pat) = v["pattern"].as_str() {
+            format!("{brief}  ·  匹配 {returned} 行 ({pat})")
+        } else if let Some(range) = v["lineRange"].as_array()
+            && range.len() == 2
+        {
+            format!(
+                "{brief}  ·  L{}-L{} ({returned} 行)",
+                range[0].as_u64().unwrap_or(0),
+                range[1].as_u64().unwrap_or(0)
+            )
+        } else {
+            format!("{brief}  ·  {returned} 行")
+        };
+        return ("✓", theme.success, summary, text.to_owned());
     }
 
     if matches!(

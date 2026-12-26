@@ -466,11 +466,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn changed_project_withholds_stale_results_and_refreshes_cached_reads() -> Result<()> {
+    async fn changed_project_preserves_append_only_history_dedups_notice_and_blocks_stale_edit() -> Result<()> {
         let root = tempfile::tempdir()?;
         let storage = tempfile::tempdir()?;
         let path = root.path().join("guide.md");
-        std::fs::write(&path, "old-marker")?;
+        std::fs::write(&path, "old-marker\n")?;
         let mut policy = Policy::capture(Mode::Agent, root.path(), &[])?;
         policy.configure_retrieval(true, true, storage.path())?;
         policy.enable_project_files()?;
@@ -485,26 +485,66 @@ mod tests {
         );
         history.push(json!({"role":"assistant","content":"old-marker"}));
         history.push(json!({"role":"user","content":"continue"}));
+
+        // Unrelated file + ignored noise directories (.git/, target/, node_modules/) must NOT trigger any notice.
         std::fs::write(root.path().join("unrelated.md"), "other")?;
+        std::fs::create_dir_all(root.path().join(".git"))?;
+        std::fs::write(root.path().join(".git/index"), "git-noise")?;
+        std::fs::create_dir_all(root.path().join("target/debug"))?;
+        std::fs::write(root.path().join("target/debug/out.tmp"), "build-noise")?;
+        std::fs::create_dir_all(root.path().join("node_modules/pkg"))?;
+        std::fs::write(root.path().join("node_modules/pkg/index.js"), "npm-noise")?;
         let (unchanged, count) = policy.current_view(&history).await?;
         assert_eq!(count, 0);
-        assert!(
-            unchanged[1]["content"]
-                .as_str()
-                .unwrap()
-                .contains("old-marker")
-        );
+        assert_eq!(unchanged.as_ref(), history.as_slice());
         policy.check_egress(&unchanged).await?;
-        std::fs::write(&path, "new-marker")?;
+
+        // External edit to previously-read file `guide.md`:
+        // 1. Historical messages [..history.len()] stay 100% byte-for-byte intact (Append-Only cache prefix!).
+        // 2. Compact tail notice appended ONCE listing `guide.md`.
+        // 3. Repeated `current_view` at the same revision does NOT spam a second notice (count == 0).
+        // 4. Attempting `propose_edits` against stale version still fails closed!
+        std::fs::write(&path, "new-marker\n")?;
         let (view, count) = policy.current_view(&history).await?;
         assert_eq!(count, 1);
-        assert!(!json!(view).to_string().contains("old-marker"));
+        assert_eq!(view.len(), history.len() + 1);
+        assert_eq!(&view[..history.len()], history.as_slice());
+        assert!(view[1]["content"].as_str().unwrap().contains("old-marker"));
+        assert!(!view[1]["content"].as_str().unwrap().contains("\"stale\":true"));
+        assert_eq!(view[2]["content"], "old-marker");
         assert_eq!(view[3]["content"], "continue");
-        assert!(json!(history).to_string().contains("old-marker"));
+        let tail_notice = view.last().unwrap();
+        assert_eq!(tail_notice["workspaceNotice"], true);
+        assert!(tail_notice["content"].as_str().unwrap().contains("guide.md"));
         policy.check_egress(&view).await?;
+
+        // Same revision -> zero duplicate notice!
+        let (repeat_view, repeat_count) = policy.current_view(&history).await?;
+        assert_eq!(repeat_count, 0);
+        assert_eq!(repeat_view.as_ref(), history.as_slice());
+
+        // Fail-closed write safety: stale edit against old content MUST still be rejected!
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let stale_edit = json!({
+                "changes": [{"path": "guide.md", "old_str": "old-marker", "new_str": "bad"}]
+            });
+            let Err(err) = policy.propose(&stale_edit) else {
+                panic!("stale edit must fail closed");
+            };
+            assert!(
+                err.downcast_ref::<crate::transaction::EditValidationFailure>()
+                    .is_some(),
+                "stale edit must fail closed with EditValidationFailure: {err:#}"
+            );
+        }
+
+        // Re-reading refreshes to the new file content.
         assert!(json!(load().await?).to_string().contains("new-marker"));
         std::fs::remove_file(path)?;
-        assert!(policy.check_egress(&view).await.is_err());
+        let (deleted_view, deleted_count) = policy.current_view(&history).await?;
+        assert_eq!(deleted_count, 1);
+        assert_eq!(&deleted_view[..history.len()], history.as_slice());
         assert!(!json!(load().await?).to_string().contains("new-marker"));
         Ok(())
     }

@@ -84,6 +84,44 @@ fn load_text(root: &Path, path: &str) -> Option<(String, Key)> {
     Some((text, key))
 }
 
+pub(super) fn is_ignored_watch_path(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    for comp in rel.components() {
+        let std::path::Component::Normal(os_name) = comp else {
+            continue;
+        };
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        // Keep ignore-rule files watched so changes to .gitignore/.dimoignore still trigger rescan.
+        if matches!(name, ".gitignore" | ".dimoignore" | ".ignore") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with('.')
+            || matches!(
+                lower.as_str(),
+                "target"
+                    | "dist"
+                    | "build"
+                    | "out"
+                    | "coverage"
+                    | "node_modules"
+                    | "vendor"
+                    | "__pycache__"
+                    | "venv"
+                    | "sessions"
+                    | "checkpoints"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn safe(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     !n.starts_with('.')
