@@ -154,12 +154,17 @@ impl EditValidationFailure {
         }
         val
     }
-    fn version_drift(path: &str, current: &str) -> Self {
+    fn version_drift(path: &str, current: &str, center_line: Option<usize>) -> Self {
         let mut failure = Self::new(path, "授权文件已变化");
         failure.kind = Some("version_drift");
         let lines: Vec<&str> = current.lines().collect();
-        failure.closest_line = Some(1);
-        failure.snippet = edit::format_anchor_snippet(&lines, 0, 2);
+        let center_zero = center_line
+            .map(|ln| ln.saturating_sub(1))
+            .unwrap_or(0)
+            .min(lines.len().saturating_sub(1));
+        failure.closest_line = Some(center_zero + 1);
+        failure.snippet =
+            edit::format_anchor_snippet(&lines, center_zero, edit::ANCHOR_SNIPPET_RADIUS);
         failure.suggestion = "文件未写入。目标文件版本已变化，请先 read_file（或 read）读取最新行号#哈希后再提交最小差量编辑。";
         failure
     }
@@ -359,7 +364,11 @@ impl Staging {
                     .entry(change.path.clone())
                     .or_insert_with(|| version.clone())
                     == &version,
-                EditValidationFailure::version_drift(&change.path, &change.before)
+                EditValidationFailure::version_drift(
+                    &change.path,
+                    &change.before,
+                    first_changed_line(&change.before, &change.after),
+                )
             );
         }
         self.bases = bases;
@@ -444,6 +453,7 @@ impl Proposal {
                 drift_failures.push(EditValidationFailure::version_drift(
                     &change.path,
                     &change.before,
+                    first_changed_line(&change.before, &change.after),
                 ));
             }
         }
@@ -521,6 +531,19 @@ impl Proposal {
 
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
+}
+
+fn first_changed_line(before: &str, after: &str) -> Option<usize> {
+    let mut b_lines = before.lines();
+    let mut a_lines = after.lines();
+    let mut line_no = 1usize;
+    loop {
+        match (b_lines.next(), a_lines.next()) {
+            (Some(b), Some(a)) if b == a => line_no += 1,
+            (None, None) => return None,
+            _ => return Some(line_no),
+        }
+    }
 }
 
 fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
