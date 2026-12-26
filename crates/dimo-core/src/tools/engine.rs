@@ -622,22 +622,28 @@ impl Dirty {
     }
 }
 fn watch(root: &Path, dir: &Path, dirty: Arc<Mutex<Dirty>>) -> Result<notify::RecommendedWatcher> {
+    let root_owned = root.to_owned();
     let dir = dir.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let mut pending = dirty.lock().unwrap_or_else(|e| e.into_inner());
         match event {
             Ok(event) if event.kind.is_access() => (),
-            Ok(event)
-                if !event.need_rescan()
-                    && !event.paths.is_empty()
-                    && pending.paths.len() < 4096 =>
-            {
-                pending.paths.extend(
-                    event
-                        .paths
-                        .into_iter()
-                        .filter(|path| !path.starts_with(&dir)),
-                )
+            Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+                let relevant: Vec<std::path::PathBuf> = event
+                    .paths
+                    .into_iter()
+                    .filter(|path| {
+                        !path.starts_with(&dir) && !store::is_ignored_watch_path(&root_owned, path)
+                    })
+                    .collect();
+                if relevant.is_empty() {
+                    return;
+                }
+                if pending.paths.len() + relevant.len() < 4096 {
+                    pending.paths.extend(relevant);
+                } else {
+                    pending.full = true;
+                }
             }
             _ => pending.full = true,
         }
@@ -1073,7 +1079,7 @@ impl Worker {
                 batch: None,
                 query: None,
                 batch_queries: Vec::new(),
-                paths: Vec::new(),
+                paths: modified.to_vec(),
                 modified: modified.to_vec(),
                 reply: JobReply::Single(reply),
             })

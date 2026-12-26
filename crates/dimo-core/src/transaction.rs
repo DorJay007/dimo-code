@@ -359,7 +359,7 @@ impl Staging {
                     .entry(change.path.clone())
                     .or_insert_with(|| version.clone())
                     == &version,
-                "暂存期间文件已变化，请重新读取"
+                EditValidationFailure::version_drift(&change.path, &change.before)
             );
         }
         self.bases = bases;
@@ -423,12 +423,12 @@ impl Proposal {
         struct Request {
             changes: Vec<edit::Edit>,
         }
-        let request: Request =
-            serde_json::from_value(arguments.clone()).context("编辑提案格式错误")?;
+        let request: Request = serde_json::from_value(arguments.clone())
+            .context(EditValidationFailure::new("提案", "编辑提案格式错误"))?;
         for change in &request.changes {
             ensure!(
                 versions.contains_key(&change.path),
-                "提案包含未授权编辑的路径"
+                EditValidationFailure::new(&change.path, "未读取或未授权编辑目标文件")
             );
             ensure!(
                 change.is_exact() || change.is_anchored(),

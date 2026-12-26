@@ -885,7 +885,9 @@ pub(super) fn plan(turn: &Turn<'_>, stats: ContextStats) -> Option<Plan> {
     }
 
     let rows = turn.messages;
-    let current = rows.iter().rposition(|row| row["role"] == "user")?;
+    let current = rows
+        .iter()
+        .rposition(|row| row["role"] == "user" && row["workspaceNotice"] != true)?;
     let latest = rows
         .iter()
         .rposition(|row| {
