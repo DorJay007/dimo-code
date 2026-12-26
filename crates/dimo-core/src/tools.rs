@@ -100,6 +100,16 @@ impl Mode {
 pub(crate) struct TurnProjectRevisions {
     pub accepted_prior: std::collections::HashSet<String>,
     pub expected_live: Option<String>,
+    /// Most recent live project revision observed via project tool calls or `current_view`.
+    pub last_observed: Option<String>,
+    /// Most recent project revision for which an external read-file change notice was emitted.
+    pub last_notified_revision: Option<String>,
+    /// Pending newly-changed read file count prepared by `append_workspace_change_notice`
+    /// for the immediately following `stream()` call's `Event::Context(stats)`.
+    pub pending_stale_count: usize,
+    /// Latest file keys produced by our own `propose_edits` / lifecycle writes so self-edits
+    /// never trigger spurious external workspace change notices.
+    pub self_edited_files: std::collections::HashMap<String, Option<engine::store::Key>>,
 }
 
 type FrozenEngrams = Arc<std::sync::Mutex<Option<(usize, Option<Arc<str>>)>>>;
@@ -760,7 +770,17 @@ impl Policy {
         self.turn_project_revisions
             .lock()
             .ok()
-            .and_then(|guard| guard.expected_live.clone())
+            .and_then(|guard| guard.expected_live.clone().or_else(|| guard.last_observed.clone()))
+    }
+
+    pub(crate) fn record_observed_project_revision(&self, rev: &str) {
+        if rev.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.turn_project_revisions.lock() {
+            guard.accepted_prior.insert(rev.to_owned());
+            guard.last_observed = Some(rev.to_owned());
+        }
     }
 
     pub(crate) fn workspace_revision_fingerprint(&self) -> String {
@@ -807,7 +827,14 @@ impl Policy {
             if let Some(previous) = guard.expected_live.take() {
                 guard.accepted_prior.insert(previous);
             }
+            for path in modified_paths {
+                guard
+                    .self_edited_files
+                    .insert(path.clone(), revision.files.get(path).copied());
+            }
             guard.accepted_prior.insert(revision.project.clone());
+            guard.last_observed = Some(revision.project.clone());
+            guard.last_notified_revision = Some(revision.project.clone());
             guard.expected_live = Some(revision.project);
         }
         Ok(())

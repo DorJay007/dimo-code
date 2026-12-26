@@ -463,6 +463,15 @@ async fn run_active(
             trace.attempt = 1;
         });
         emit(Event::Start(step))?;
+        // Append-Only external workspace change check: if any previously-read tracked source file
+        // changed externally, append ONE compact tail notice directly into `messages` without ever
+        // mutating prior history (preserving 100% byte-for-byte Prompt Cache prefix across steps).
+        tokio::time::timeout(
+            turn.timeout,
+            policy.append_workspace_change_notice(&mut messages),
+        )
+        .await
+        .context("项目变更复核超时")??;
         let mut usage = None;
         let mut stats = ContextStats {
             pinned: turn.system.len(),
@@ -1163,6 +1172,11 @@ async fn run_active(
                 })
                 .await?
         };
+        for result in &live_results {
+            if let Some(rev) = result["projectRevision"].as_str() {
+                policy.record_observed_project_revision(rev);
+            }
+        }
 
         let mut was_intercepted = vec![false; calls.len()];
         let mut results: Vec<Value> = Vec::with_capacity(calls.len());
@@ -1387,7 +1401,10 @@ impl Provider {
         }
         let mut pending = std::collections::VecDeque::<(String, String, Value)>::new();
         let mut history_ids = std::collections::HashSet::new();
-        let current_user = t.messages.iter().rposition(|m| m["role"] == "user");
+        let current_user = t
+            .messages
+            .iter()
+            .rposition(|m| m["role"] == "user" && m["workspaceNotice"] != true);
         let duplicates = memory::duplicates(t.messages, keep_latest);
         for (i, m) in t.messages.iter().enumerate() {
             if let Some((id, name, scope)) = pending.pop_front() {
@@ -1434,7 +1451,7 @@ impl Provider {
             if !attachments.is_empty() {
                 ensure!(m["role"] == "user", "仅用户消息支持图片附件");
             }
-            if m["role"] == "user" {
+            if m["role"] == "user" && m["workspaceNotice"] != true {
                 layout.users.push(messages.len());
             }
             // References are request-only data: never system instructions or saved user input.

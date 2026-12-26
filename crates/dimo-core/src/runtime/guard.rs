@@ -24,6 +24,7 @@ struct ReadKey {
 #[derive(Clone, Debug)]
 struct ReadRecord {
     call_id: String,
+    obs_id: Option<String>,
     version: String,
     message_index: usize,
     raw_bytes: usize,
@@ -174,7 +175,18 @@ impl LoopGuard {
                 self.estimated_tokens_saved =
                     self.estimated_tokens_saved.saturating_add(saved_tokens);
                 let short_ver = &current_version[..current_version.len().min(16)];
-                let content = json!({
+                let notice = if let Some(ref obs_id) = record.obs_id {
+                    format!(
+                        "File `{}` is unchanged (version {}) and already archived in `{}` ({}). Use `read_observation(id=\"{}\", line_range=..., pattern=...)` to inspect lines directly instead of re-reading or calling history_slice.",
+                        key.path, short_ver, obs_id, record.range_label, obs_id
+                    )
+                } else {
+                    format!(
+                        "File `{}` is unchanged (version {}) since earlier read ({}) which is still in active context. Reuse that content directly (do NOT pass call IDs to history_slice) or specify a new offset/range.",
+                        key.path, short_ver, record.range_label
+                    )
+                };
+                let mut payload = json!({
                     "deduplicated": true,
                     "unchanged": true,
                     "path": key.path,
@@ -182,12 +194,12 @@ impl LoopGuard {
                     "previousCallId": record.call_id,
                     "range": record.range_label,
                     "estimatedTokensSaved": saved_tokens,
-                    "notice": format!(
-                        "File `{}` is unchanged (version {}) since `{}` ({}) which is still in active context. Reuse that content or specify a new offset/range.",
-                        key.path, short_ver, record.call_id, record.range_label
-                    )
-                })
-                .to_string();
+                    "notice": notice
+                });
+                if let Some(ref obs_id) = record.obs_id {
+                    payload["obs_id"] = json!(obs_id);
+                }
+                let content = payload.to_string();
                 policy.diagnose(ExtendedDiagnostic::LoopGuard {
                     step,
                     call_id: call.id.clone(),
@@ -335,10 +347,14 @@ impl LoopGuard {
                         .map(str::to_owned)
                         .or_else(|| policy.current_file_version(&key.path));
                     if let Some(version) = version {
+                        let obs_id = serde_json::from_str::<Value>(content)
+                            .ok()
+                            .and_then(|v| v["obs_id"].as_str().map(str::to_owned));
                         self.active_reads.insert(
                             key,
                             ReadRecord {
                                 call_id: call.id.clone(),
+                                obs_id,
                                 version,
                                 message_index,
                                 raw_bytes: content.len(),
