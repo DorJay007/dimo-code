@@ -1348,7 +1348,7 @@ pub(crate) fn hash(line: &str) -> String {
 }
 
 #[cfg(unix)]
-fn snapshot(root: &Path, path: &str) -> Result<String> {
+pub(crate) fn snapshot(root: &Path, path: &str) -> Result<String> {
     use rustix::fs::{Mode, OFlags, openat};
     use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Component};
     let mut dir = File::open(root)?;
@@ -1374,7 +1374,7 @@ fn snapshot(root: &Path, path: &str) -> Result<String> {
     Ok(text)
 }
 #[cfg(not(unix))]
-fn snapshot(_: &Path, _: &str) -> Result<String> {
+pub(crate) fn snapshot(_: &Path, _: &str) -> Result<String> {
     anyhow::bail!("本平台尚未开放文件访问")
 }
 

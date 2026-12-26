@@ -855,3 +855,108 @@ fn cross_file_atomic_group_all_or_nothing_precommit_syntax_and_group_undo() -> R
     assert_eq!(fs::read_to_string(&b)?, "pub fn b() -> i32 { 20 }\n");
     Ok(())
 }
+
+#[test]
+fn edit_failure_receipts_attach_wide_anchored_context_for_invalid_stale_not_found_and_drift()
+-> Result<()> {
+    use crate::tools::{Mode, Policy, hash};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("viewer_client.rs");
+    let mut src_lines = Vec::with_capacity(120);
+    for i in 1..=120 {
+        if i == 80 {
+            src_lines.push("    pub cmd_tx: mpsc::UnboundedSender<String>,".to_owned());
+        } else {
+            src_lines.push(format!("// viewer line {i}: filler content"));
+        }
+    }
+    let content = format!("{}\n", src_lines.join("\n"));
+    fs::write(&path, &content)?;
+    let paths = ["viewer_client.rs".to_owned()];
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &paths)?;
+    policy.enable_edit_proposals(&paths)?;
+
+    let expected_l80 = format!(
+        "80#{}|     pub cmd_tx: mpsc::UnboundedSender<String>,",
+        hash("    pub cmd_tx: mpsc::UnboundedSender<String>,")
+    );
+    let expected_l65 = format!("65#{}|", hash("// viewer line 65: filler content"));
+    let expected_l95 = format!("95#{}|", hash("// viewer line 95: filler content"));
+
+    // 1. Missing `#hash` (`需要 行号#哈希`) must still attach ±15..30 line anchored snippet around line 80.
+    let missing_hash = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "viewer_client.rs",
+                "edits": [{"op": "replace", "start_anchor": "80", "content": "    pub cmd_tx: mpsc::Sender<String>,"}]
+            }]
+        }))
+        .err()
+        .unwrap();
+    let f_invalid = missing_hash
+        .downcast_ref::<EditValidationFailure>()
+        .unwrap();
+    assert_eq!(f_invalid.kind, Some("invalid_anchor"));
+    assert_eq!(f_invalid.reason, "需要 行号#哈希");
+    assert_eq!(f_invalid.closest_line, Some(80));
+    let snip_invalid = f_invalid.snippet.as_deref().unwrap();
+    assert!(snip_invalid.contains(&expected_l80), "snippet={snip_invalid}");
+    assert!(snip_invalid.contains(&expected_l65), "snippet={snip_invalid}");
+    assert!(snip_invalid.contains(&expected_l95), "snippet={snip_invalid}");
+    assert!(
+        snip_invalid.lines().count() >= 31,
+        "expected >=31 anchored lines (±15..20), got {}",
+        snip_invalid.lines().count()
+    );
+
+    // 2. Stale anchor (`第 80 行锚点已失效`) returns wide anchored snippet around line 80.
+    let stale_err = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "viewer_client.rs",
+                "edits": [{"op": "replace", "start_anchor": "80#zz", "content": "    pub cmd_tx: mpsc::Sender<String>,"}]
+            }]
+        }))
+        .err()
+        .unwrap();
+    let f_stale = stale_err.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(f_stale.kind, Some("stale_anchor"));
+    let snip_stale = f_stale.snippet.as_deref().unwrap();
+    assert!(snip_stale.contains(&expected_l80));
+    assert!(snip_stale.contains(&expected_l65));
+    assert!(snip_stale.contains(&expected_l95));
+
+    // 3. `not_found` (`未找到原文`) returns wide anchored snippet near closest line.
+    let nf_err = policy
+        .propose(&json!({
+            "changes": [{
+                "path": "viewer_client.rs",
+                "old_str": "pub cmd_tx: mpsc::BoundedSender<String>,",
+                "new_str": "pub cmd_tx: mpsc::Sender<String>,"
+            }]
+        }))
+        .err()
+        .unwrap();
+    let f_nf = nf_err.downcast_ref::<EditValidationFailure>().unwrap();
+    assert_eq!(f_nf.kind, Some("not_found"));
+    assert_eq!(f_nf.closest_line, Some(80));
+    let snip_nf = f_nf.snippet.as_deref().unwrap();
+    assert!(snip_nf.contains(&expected_l80));
+    assert!(snip_nf.contains(&expected_l65));
+    assert!(snip_nf.contains(&expected_l95));
+
+    // 4. Using the anchor extracted directly from `invalid_anchor` snippet succeeds in one shot!
+    let fresh_anchor = expected_l80.split('|').next().unwrap();
+    let proposal = policy.propose(&json!({
+        "changes": [{
+            "path": "viewer_client.rs",
+            "edits": [{"op": "replace", "start_anchor": fresh_anchor, "content": "    pub cmd_tx: mpsc::Sender<String>,"}]
+        }]
+    }))?;
+    let home = tempfile::tempdir()?;
+    let preview = proposal.preview(home.path())?;
+    let token = preview.summary["approval"].as_str().unwrap();
+    proposal.review(home.path(), Some(token))?;
+    assert!(fs::read_to_string(&path)?.contains("pub cmd_tx: mpsc::Sender<String>,"));
+    Ok(())
+}

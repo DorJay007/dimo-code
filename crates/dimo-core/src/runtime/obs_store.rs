@@ -78,7 +78,27 @@ impl ObservationStore {
         meta.bytes = content.len();
         meta.lines = content.lines().count();
         if let Ok(mut map) = self.entries.lock() {
-            if map.contains_key(&id) {
+            if let Some(existing) = map.get_mut(&id) {
+                let mut meta_updated = false;
+                if existing.meta.tool.is_empty() && !meta.tool.is_empty() {
+                    existing.meta.tool = meta.tool;
+                    meta_updated = true;
+                }
+                if existing.meta.target.is_empty() && !meta.target.is_empty() {
+                    existing.meta.target = meta.target;
+                    meta_updated = true;
+                }
+                if existing.meta.version.is_none() && meta.version.is_some() {
+                    existing.meta.version = meta.version;
+                    meta_updated = true;
+                }
+                if meta_updated
+                    && let Some(ref dir) = self.dir
+                    && fs::create_dir_all(dir).is_ok()
+                    && let Ok(meta_json) = serde_json::to_vec(&existing.meta)
+                {
+                    let _ = fs::write(dir.join(format!("{id}.meta.json")), meta_json);
+                }
                 return id;
             }
             if let Some(ref dir) = self.dir
@@ -87,6 +107,11 @@ impl ObservationStore {
                 let file_path = dir.join(format!("{id}.txt"));
                 if !file_path.exists() {
                     let _ = fs::write(&file_path, content);
+                }
+                if (!meta.tool.is_empty() || !meta.target.is_empty() || meta.version.is_some())
+                    && let Ok(meta_json) = serde_json::to_vec(&meta)
+                {
+                    let _ = fs::write(dir.join(format!("{id}.meta.json")), meta_json);
                 }
             }
             map.insert(
@@ -100,21 +125,35 @@ impl ObservationStore {
         id
     }
 
-    pub fn get_raw(&self, id: &str) -> Result<String> {
+    fn get_entry(&self, id: &str) -> Result<StoredObservation> {
         ensure!(is_valid_obs_id(id), "无效的观测句柄：{id}");
         if let Ok(map) = self.entries.lock()
             && let Some(entry) = map.get(id)
         {
-            return Ok(entry.content.clone());
+            return Ok(entry.clone());
         }
         if let Some(ref dir) = self.dir {
             let file_path = dir.join(format!("{id}.txt"));
             if file_path.is_file() {
-                return fs::read_to_string(&file_path)
-                    .with_context(|| format!("读取归档观测失败：{id}"));
+                let content = fs::read_to_string(&file_path)
+                    .with_context(|| format!("读取归档观测失败：{id}"))?;
+                let meta_path = dir.join(format!("{id}.meta.json"));
+                let meta = fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<ObservationMeta>(&raw).ok())
+                    .unwrap_or_else(|| ObservationMeta {
+                        bytes: content.len(),
+                        lines: content.lines().count(),
+                        ..Default::default()
+                    });
+                return Ok(StoredObservation { meta, content });
             }
         }
         anyhow::bail!("未找到观测句柄：{id}")
+    }
+
+    pub fn get_raw(&self, id: &str) -> Result<String> {
+        Ok(self.get_entry(id)?.content)
     }
 
     pub fn read_slice(&self, id: &str, offset: usize, limit: usize) -> Result<Value> {
@@ -129,6 +168,18 @@ impl ObservationStore {
         line_range: Option<(usize, usize)>,
         pattern: Option<&str>,
     ) -> Result<Value> {
+        self.read_filtered_in_workspace(id, offset, limit, line_range, pattern, None)
+    }
+
+    pub fn read_filtered_in_workspace(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        line_range: Option<(usize, usize)>,
+        pattern: Option<&str>,
+        workspace_root: Option<&Path>,
+    ) -> Result<Value> {
         let (start_line, end_line) = if let Some((start, end)) = line_range {
             ensure!(
                 start >= 1 && end >= start && end.saturating_sub(start) < 20_000,
@@ -139,23 +190,60 @@ impl ObservationStore {
             ensure!(offset >= 1 && (1..=2000).contains(&limit), "行范围参数无效");
             (offset, None)
         };
-        let raw = self.get_raw(id)?;
+        let entry = self.get_entry(id)?;
+        let is_file_read = matches!(entry.meta.tool.as_str(), "read_file" | "read");
+        let mut raw = entry.content.clone();
+        let mut version_changed = false;
+        let mut file_missing = false;
+        let mut stale_notice: Option<String> = None;
+        let mut disk_version_short: Option<String> = None;
+
+        if is_file_read
+            && !entry.meta.target.is_empty()
+            && let Some(root) = workspace_root
+        {
+            match crate::tools::snapshot(root, &entry.meta.target) {
+                Ok(disk_text) => {
+                    let disk_ver = format!("{:x}", Sha256::digest(disk_text.as_bytes()));
+                    let short_disk = disk_ver[..disk_ver.len().min(16)].to_owned();
+                    disk_version_short = Some(short_disk.clone());
+                    if archived_differs_from_disk(&entry, &disk_text, &disk_ver) {
+                        version_changed = true;
+                        let archived_hint = entry
+                            .meta
+                            .version
+                            .as_deref()
+                            .map(|v| format!("，归档版本 {}", &v[..v.len().min(16)]))
+                            .unwrap_or_default();
+                        stale_notice = Some(format!(
+                            "文件 `{}` 磁盘版本已变更（当前版本 {}{}）；以下返回当前磁盘版本的最新行号与 `行号#哈希` 锚点。若需编辑该文件，请先调用 `read_file(path=\"{}\", anchors=true)` 同步版本。",
+                            entry.meta.target, short_disk, archived_hint, entry.meta.target
+                        ));
+                        raw = disk_text;
+                    } else if !has_anchor_prefix(&entry.content) && entry.content != disk_text {
+                        // Unanchored partial read_file archive: align line numbers with current disk file.
+                        raw = disk_text;
+                    }
+                }
+                Err(_) => {
+                    if !root.join(&entry.meta.target).exists() {
+                        file_missing = true;
+                        stale_notice = Some(format!(
+                            "文件 `{}` 在磁盘上已不存在，以下仅显示归档快照。",
+                            entry.meta.target
+                        ));
+                    }
+                }
+            }
+        }
+
         let total_bytes = raw.len();
         let all_lines: Vec<&str> = raw.lines().collect();
         let total_lines = all_lines.len();
-        let parse_anchor_line = |line: &str| -> Option<usize> {
-            let (prefix, _) = line.split_once("| ")?;
-            let (num, hash) = prefix.split_once('#')?;
-            if hash.len() == 2 && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-                num.parse::<usize>().ok()
-            } else {
-                None
-            }
-        };
         let first_anchor = all_lines
             .iter()
             .take(4)
-            .find_map(|line| parse_anchor_line(line));
+            .find_map(|line| parse_anchor_parts(line).map(|(n, _, _)| n));
         // When an anchored read_file chunk starts past file line 1 (e.g. offset > 0 starting at L446)
         // and the caller asks for `line_range: [446, 515]`, map file line numbers cleanly onto the
         // chunk instead of returning lines 891..960.
@@ -163,7 +251,7 @@ impl ObservationStore {
             first > 1 && line_range.is_some_and(|(s, _)| s >= first)
         });
         if total_lines == 0 || (!use_file_line_range && start_line > total_lines) {
-            return Ok(json!({
+            let mut empty = json!({
                 "id": id,
                 "offset": start_line,
                 "linesReturned": 0,
@@ -171,7 +259,17 @@ impl ObservationStore {
                 "totalBytes": total_bytes,
                 "nextOffset": Value::Null,
                 "text": ""
-            }));
+            });
+            attach_file_obs_meta(
+                &mut empty,
+                is_file_read,
+                &entry.meta.target,
+                disk_version_short.as_deref(),
+                version_changed,
+                file_missing,
+                stale_notice.as_deref(),
+            );
+            return Ok(empty);
         }
 
         let effective_end = if use_file_line_range {
@@ -213,7 +311,7 @@ impl ObservationStore {
             if use_file_line_range
                 && let Some((req_start, req_end)) = line_range
             {
-                let Some(file_ln) = parse_anchor_line(line) else {
+                let Some((file_ln, _, _)) = parse_anchor_parts(line) else {
                     last_scanned = idx + 1;
                     continue;
                 };
@@ -247,9 +345,13 @@ impl ObservationStore {
                 hit_cap = true;
                 break;
             }
-            // Avoid double-prefixing lines that already carry exact `line#hash| ` anchors.
-            let formatted = if parse_anchor_line(line).is_some() {
+            // Avoid double-prefixing lines that already carry exact `line#hash| ` anchors;
+            // for archived `read_file`/`read` observations without anchors, attach `line#hash| `
+            // so returned lines are immediately usable by `propose_edits`.
+            let formatted = if parse_anchor_parts(line).is_some() {
                 format!("{line}\n")
+            } else if is_file_read {
+                format!("{}#{}| {}\n", idx + 1, crate::tools::hash(line), line)
             } else {
                 format!("{}| {}\n", idx + 1, line)
             };
@@ -291,6 +393,15 @@ impl ObservationStore {
             out["pattern"] = json!(pat);
             out["matchedLines"] = json!(matched_lines);
         }
+        attach_file_obs_meta(
+            &mut out,
+            is_file_read,
+            &entry.meta.target,
+            disk_version_short.as_deref(),
+            version_changed,
+            file_missing,
+            stale_notice.as_deref(),
+        );
         Ok(out)
     }
 
@@ -316,6 +427,91 @@ impl ObservationStore {
                 lines: stored.meta.lines,
             })
             .collect()
+    }
+}
+
+fn parse_anchor_parts(line: &str) -> Option<(usize, &str, &str)> {
+    let (prefix, rest) = line.split_once("| ")?;
+    let (num, hash) = prefix.split_once('#')?;
+    if hash.len() == 2 && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        Some((num.parse::<usize>().ok()?, hash, rest))
+    } else {
+        None
+    }
+}
+
+fn has_anchor_prefix(text: &str) -> bool {
+    text.lines()
+        .take(4)
+        .any(|line| parse_anchor_parts(line).is_some())
+}
+
+fn archived_differs_from_disk(
+    entry: &StoredObservation,
+    disk_text: &str,
+    disk_version: &str,
+) -> bool {
+    if let Some(ref archived_ver) = entry.meta.version
+        && !archived_ver.is_empty()
+    {
+        return !disk_version.starts_with(archived_ver) && archived_ver != disk_version;
+    }
+    let disk_lines: Vec<&str> = disk_text.lines().collect();
+    let entry_lines: Vec<&str> = entry.content.lines().collect();
+    if has_anchor_prefix(&entry.content) {
+        if entry_lines.len() > disk_lines.len() {
+            return true;
+        }
+        for line in &entry_lines {
+            if let Some((ln, expected_hash, _)) = parse_anchor_parts(line) {
+                let Some(disk_line) = ln.checked_sub(1).and_then(|i| disk_lines.get(i)) else {
+                    return true;
+                };
+                if crate::tools::hash(disk_line) != expected_hash {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if entry_lines.len() > disk_lines.len() {
+        return true;
+    }
+    if entry_lines == disk_lines {
+        return false;
+    }
+    !disk_text.contains(&entry.content)
+}
+
+fn attach_file_obs_meta(
+    out: &mut Value,
+    is_file_read: bool,
+    target: &str,
+    disk_version: Option<&str>,
+    version_changed: bool,
+    file_missing: bool,
+    notice: Option<&str>,
+) {
+    if !is_file_read {
+        return;
+    }
+    out["anchors"] = json!(true);
+    if !target.is_empty() {
+        out["path"] = json!(target);
+    }
+    if let Some(ver) = disk_version {
+        out["diskVersion"] = json!(ver);
+    }
+    if version_changed {
+        out["versionChanged"] = json!(true);
+        out["staleObservation"] = json!(true);
+    }
+    if file_missing {
+        out["fileMissing"] = json!(true);
+        out["staleObservation"] = json!(true);
+    }
+    if let Some(msg) = notice {
+        out["notice"] = json!(msg);
     }
 }
 
@@ -388,7 +584,11 @@ pub(crate) fn validate(call: &Call) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn execute(store: &ObservationStore, call: &Call) -> Result<(String, bool)> {
+pub(crate) fn execute_in_workspace(
+    store: &ObservationStore,
+    workspace_root: Option<&Path>,
+    call: &Call,
+) -> Result<(String, bool)> {
     validate(call)?;
     let id = call.arguments["id"].as_str().context("缺少 id")?;
     let offset = call.arguments["offset"].as_u64().unwrap_or(1) as usize;
@@ -399,10 +599,15 @@ pub(crate) fn execute(store: &ObservationStore, call: &Call) -> Result<(String, 
         .and_then(Value::as_array)
         .and_then(|arr| Some((arr.first()?.as_u64()? as usize, arr.get(1)?.as_u64()? as usize)));
     let pattern = call.arguments.get("pattern").and_then(Value::as_str);
-    match store.read_filtered(id, offset, limit, line_range, pattern) {
+    match store.read_filtered_in_workspace(id, offset, limit, line_range, pattern, workspace_root) {
         Ok(val) => Ok((val.to_string(), false)),
         Err(err) => Ok((json!({"error": err.to_string()}).to_string(), true)),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn execute(store: &ObservationStore, call: &Call) -> Result<(String, bool)> {
+    execute_in_workspace(store, None, call)
 }
 
 /// Strip Hashline prefixes (`12#ab| code`) or JSON `read_file` envelopes to recover raw source text,
@@ -578,6 +783,114 @@ mod tests {
         assert!(!text.contains("450#7n|"));
         // Must NOT emit confusing double line prefixes like `1| 446#31|`
         assert!(!text.contains("1| 446#31|"), "double prefix leaked: {text}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_observation_returns_disk_consistent_anchors_and_handles_version_drift() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let obs_dir = tempfile::tempdir()?;
+        let rel = "src/viewer_client.rs";
+        let full = workspace.path().join(rel);
+        fs::create_dir_all(full.parent().unwrap())?;
+        let v1 = [
+            "use std::sync::Arc;",
+            "const MAX_RECONNECT: u32 = 5;",
+            "pub struct Handle {",
+            "    pub cmd_tx: UnboundedSender<String>,",
+            "}",
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&full, &v1)?;
+        let v1_ver = format!("{:x}", Sha256::digest(v1.as_bytes()));
+
+        // Store an UNANCHORED read_file observation persistently and reload from disk to also verify `.meta.json`.
+        let store = ObservationStore::new_persistent(obs_dir.path().to_path_buf());
+        let obs_id = store.put(
+            &v1,
+            ObservationMeta {
+                tool: "read_file".into(),
+                target: rel.into(),
+                version: Some(v1_ver),
+                ..Default::default()
+            },
+        );
+        let reloaded = ObservationStore::new_persistent(obs_dir.path().to_path_buf());
+
+        // 1. Disk unchanged: read_observation(line_range) returns exact `line#hash|` anchors matching disk.
+        let slice_v1 = reloaded.read_filtered_in_workspace(
+            &obs_id,
+            1,
+            200,
+            Some((2, 4)),
+            None,
+            Some(workspace.path()),
+        )?;
+        assert_eq!(slice_v1["anchors"], true);
+        assert!(slice_v1["versionChanged"].is_null());
+        let t1 = slice_v1["text"].as_str().unwrap();
+        assert!(
+            t1.contains(&format!(
+                "2#{}| const MAX_RECONNECT: u32 = 5;",
+                crate::tools::hash("const MAX_RECONNECT: u32 = 5;")
+            )),
+            "expected anchored line 2: {t1}"
+        );
+        assert!(
+            t1.contains(&format!(
+                "4#{}|     pub cmd_tx: UnboundedSender<String>,",
+                crate::tools::hash("    pub cmd_tx: UnboundedSender<String>,")
+            )),
+            "expected anchored line 4: {t1}"
+        );
+
+        // 2. Disk modified (line inserted at top shifting line numbers!):
+        //    read_observation must notify version drift AND return CURRENT disk line numbers + hashes!
+        let v2 = [
+            "// inserted header",
+            "use std::sync::Arc;",
+            "const MAX_RECONNECT: u32 = 5;",
+            "pub struct Handle {",
+            "    pub cmd_tx: Sender<String>,",
+            "}",
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&full, &v2)?;
+
+        let slice_v2 = reloaded.read_filtered_in_workspace(
+            &obs_id,
+            1,
+            200,
+            Some((3, 5)),
+            None,
+            Some(workspace.path()),
+        )?;
+        assert_eq!(slice_v2["anchors"], true);
+        assert_eq!(slice_v2["versionChanged"], true);
+        assert_eq!(slice_v2["staleObservation"], true);
+        assert!(
+            slice_v2["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("磁盘版本已变更") && n.contains("行号#哈希")),
+            "expected drift notice: {slice_v2}"
+        );
+        let t2 = slice_v2["text"].as_str().unwrap();
+        assert!(
+            t2.contains(&format!(
+                "3#{}| const MAX_RECONNECT: u32 = 5;",
+                crate::tools::hash("const MAX_RECONNECT: u32 = 5;")
+            )),
+            "expected shifted current-disk line 3: {t2}"
+        );
+        assert!(
+            t2.contains(&format!(
+                "5#{}|     pub cmd_tx: Sender<String>,",
+                crate::tools::hash("    pub cmd_tx: Sender<String>,")
+            )),
+            "expected updated current-disk line 5: {t2}"
+        );
         Ok(())
     }
 }

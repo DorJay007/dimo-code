@@ -303,6 +303,7 @@ pub(crate) fn distill_sync(
     args: &Value,
     raw: &str,
     cfg: IngressConfig,
+    file_version: Option<String>,
 ) -> IngressOutcome {
     let raw_bytes = raw.len();
     if !cfg.enabled || is_exempt_tool(tool_name) {
@@ -365,7 +366,7 @@ pub(crate) fn distill_sync(
         ObservationMeta {
             tool: tool_name.to_owned(),
             target: target.clone(),
-            version: None,
+            version: file_version,
             bytes: archive_body.len(),
             lines: archive_body.lines().count(),
         },
@@ -555,6 +556,7 @@ mod tests {
             &json!({"command": "cargo test"}),
             &build_log,
             cfg,
+            None,
         );
         assert_eq!(tier1_out.tier, 1);
         assert!(tier1_out.distilled_bytes < tier1_out.raw_bytes / 10);
@@ -576,6 +578,7 @@ mod tests {
             &json!({"command": "cargo test"}),
             &huge_err_log,
             cfg,
+            None,
         );
         assert_eq!(out.tier, 2);
         let obs_id = out.obs_id.as_deref().expect("obs_id assigned");
@@ -597,7 +600,7 @@ mod tests {
             .map(|i| json!({"id": i, "name": format!("widget_{i}"), "description": "x".repeat(40)}))
             .collect();
         let big_json = json!({"status": "ok", "items": big_items, "meta": {"version": 2}}).to_string();
-        let json_out = distill_sync(&store, "mcp__api__list", &json!({}), &big_json, cfg);
+        let json_out = distill_sync(&store, "mcp__api__list", &json!({}), &big_json, cfg, None);
         assert_eq!(json_out.tier, 2);
         assert!(json_out.distilled_bytes < big_json.len() / 5);
         assert!(json_out.content.contains("array[120]"));
@@ -608,7 +611,14 @@ mod tests {
             .map(|i| format!("2026-12-25 INFO worker step={i} payload={}", "a".repeat(30)))
             .collect::<Vec<_>>()
             .join("\n");
-        let log_out = distill_sync(&store, "grep-search", &json!({"pattern": "INFO"}), &big_log, cfg);
+        let log_out = distill_sync(
+            &store,
+            "grep-search",
+            &json!({"pattern": "INFO"}),
+            &big_log,
+            cfg,
+            None,
+        );
         assert_eq!(log_out.tier, 2);
         assert!(log_out.distilled_bytes < big_log.len() / 3);
         assert!(log_out.content.contains("step=1 "));
@@ -638,6 +648,7 @@ mod tests {
             &json!({"path": "src/cache_manager.rs", "anchors": true}),
             &read_file_json,
             cfg,
+            None,
         );
         assert_eq!(rf_out.tier, 2);
         assert!(rf_out.distilled_bytes < rf_out.raw_bytes / 10);

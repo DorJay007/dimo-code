@@ -417,7 +417,7 @@ async fn run_active(
         .collect();
     let mut bytes = 0;
     let mut budget = provider.calibrated_budget(&turn);
-    let mut loop_guard = guard::LoopGuard::default();
+    let mut loop_guard = guard::LoopGuard::from_history(&messages);
     let mut tail_anchor = TailAnchorTracker::default();
     let run_started = std::time::Instant::now();
     let mut subagent_calls_used: u32 = 0;
@@ -523,7 +523,7 @@ async fn run_active(
                 .await;
             if let Some((index, record)) = checkpoint {
                 messages.get_mut(index).context("摘要位置无效")?["contextCheckpoint"] = record;
-                loop_guard.on_compaction(index + 1);
+                loop_guard.on_compaction(index + 1, &messages);
                 tail_anchor.note_compaction();
             }
             match result {
@@ -724,6 +724,7 @@ async fn run_active(
                     if corrections >= 3 || step == turn.max_turns {
                         return Err(error);
                     }
+                    loop_guard.on_edit_validation_failure(failure);
                     corrections += 1;
                     let arg_bytes: usize = calls
                         .iter()
@@ -1005,6 +1006,8 @@ async fn run_active(
         let mut slots: Vec<Slot> = Vec::with_capacity(calls.len());
         let mut subagent_calls: Vec<Call> = Vec::new();
         let mut live_calls: Vec<Call> = Vec::new();
+        let mut bypass_ingress_for_anchors: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for call in &calls {
             if call.name == PLAN_TOOL_NAME {
                 ensure!(policy.workflow_enabled(), "未授权的工具");
@@ -1016,7 +1019,8 @@ async fn run_active(
                 let scope = policy.scope(call)?;
                 let store = policy.observation_store().context("观测归档未启用")?;
                 emit(Event::Tool(call, false))?;
-                let (content, is_error) = obs_store::execute(store, call)?;
+                let (content, is_error) =
+                    obs_store::execute_in_workspace(store, Some(policy.root_path()), call)?;
                 emit(Event::Tool(call, true))?;
                 slots.push(Slot::Ready(
                     json!({
@@ -1140,12 +1144,22 @@ async fn run_active(
                     }),
                     true,
                 ));
-            } else if let Some(msg) = loop_guard.intercept(step, &policy, call) {
+            } else if let Some(msg) = loop_guard.intercept(step, &policy, call, &messages) {
                 emit(Event::Tool(call, false))?;
                 emit(Event::Tool(call, true))?;
                 slots.push(Slot::Ready(msg, true));
             } else {
-                live_calls.push(call.clone());
+                let mut exec_call = call.clone();
+                if matches!(exec_call.name.as_str(), "read" | "read_file")
+                    && let Some(path) = exec_call.arguments["path"].as_str()
+                    && loop_guard.needs_anchored_recovery(path)
+                {
+                    if exec_call.name == "read_file" && exec_call.arguments["anchors"] != true {
+                        exec_call.arguments["anchors"] = json!(true);
+                    }
+                    bypass_ingress_for_anchors.insert(exec_call.id.clone());
+                }
+                live_calls.push(exec_call);
                 slots.push(Slot::Live);
             }
         }
@@ -1207,13 +1221,29 @@ async fn run_active(
                 if was_intercepted[idx] && call.name == SUBAGENT_TOOL_NAME {
                     continue;
                 }
+                if bypass_ingress_for_anchors.contains(&call.id) {
+                    continue;
+                }
                 if let Some(raw_text) = result["content"].as_str() {
+                    let file_version = if matches!(call.name.as_str(), "read" | "read_file") {
+                        result["snapshotScope"]["version"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                call.arguments["path"]
+                                    .as_str()
+                                    .and_then(|p| policy.current_file_version(p))
+                            })
+                    } else {
+                        None
+                    };
                     let mut outcome = ingress::distill_sync(
                         &obs_store,
                         &call.name,
                         &call.arguments,
                         raw_text,
                         ingress_cfg,
+                        file_version,
                     );
                     if ingress_cfg.distill_aux && outcome.tier >= 2 {
                         outcome = provider
@@ -1251,6 +1281,19 @@ async fn run_active(
                 } else if content.contains("exit_code=Some(0)") {
                     policy.resolve_failure(cmd, "run_shell exit 0", step);
                 }
+            }
+        }
+        // Append-only shell bypass hint: when `propose_edits` recently failed with missing/stale
+        // anchors for a file and the model reads that same file via `sed`/`cat`, append one concise
+        // hint line to the new tool result without mutating any prior message.
+        for (idx, (call, result)) in calls.iter().zip(results.iter_mut()).enumerate() {
+            if !was_intercepted[idx]
+                && call.name == "run_shell"
+                && let Some(cmd) = call.arguments["command"].as_str()
+                && let Some(hint) = loop_guard.shell_anchor_bypass_hint(cmd)
+                && let Some(existing) = result["content"].as_str()
+            {
+                result["content"] = Value::String(format!("{existing}\n{hint}"));
             }
         }
         // Cache-Safe Tail Attention Anchor: append compact active reminder ONLY to newest tool

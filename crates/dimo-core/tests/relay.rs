@@ -4298,3 +4298,734 @@ async fn ask_mode_stale_anchor_self_corrects_after_workspace_change_and_distille
     assert!(!updated.contains(correct_line518));
     policy.revoke();
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn loop_guard_breaks_anchor_deadlock_after_distillation_shell_bypass_and_allows_valid_dedup() {
+    use dimo_core::runtime::{ExtendedDiagnostic, IngressConfig, ObservationStore};
+    use dimo_core::tools::ProposalDecision;
+    use std::sync::Arc;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let src_dir = workspace.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let viewer_file = src_dir.join("viewer_client.rs");
+    // >6 KiB file so Step 1 read_file triggers Tier 2 ingress distillation into ObservationStore!
+    let mut lines = Vec::with_capacity(140);
+    for i in 1..=140 {
+        if i == 80 {
+            lines.push("    pub cmd_tx: mpsc::UnboundedSender<String>,".to_owned());
+        } else {
+            lines.push(format!(
+                "// line {i:03}: viewer_client filler padding to trigger ingress distillation cleanly"
+            ));
+        }
+    }
+    std::fs::write(&viewer_file, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let call_sse = |call_id: &str, name: &str, args: Value, inp: u64, cached: u64| {
+        sse(&[json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "input_tokens": inp,
+                    "output_tokens": 30,
+                    "input_tokens_details": {"cached_tokens": cached}
+                },
+                "output": [{
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args.to_string()
+                }]
+            }
+        })])
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut raw_reqs: Vec<Vec<u8>> = Vec::new();
+        for step in 0..8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req_bytes = read_http_request(&mut stream);
+            let req_json: Value = serde_json::from_slice(&req_bytes).unwrap();
+            raw_reqs.push(req_bytes);
+
+            let body = match step {
+                // Step 1: initial read_file -> distilled into Tier 2 obs_*
+                0 => call_sse(
+                    "rf1",
+                    "read_file",
+                    json!({"path": "src/viewer_client.rs", "anchors": true}),
+                    2000,
+                    0,
+                ),
+                // Step 2: propose_edits fails with missing `#hash` (`需要 行号#哈希`)
+                1 => {
+                    let last = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    assert!(
+                        last.contains("\"distilled\":true") && last.contains("obs_"),
+                        "Step 1 read_file should be distilled: {last}"
+                    );
+                    call_sse(
+                        "pe_bad",
+                        "propose_edits",
+                        json!({"changes":[{"path":"src/viewer_client.rs","edits":[{"op":"replace","start_anchor":"80","content":"    pub cmd_tx: mpsc::Sender<String>,"}]}]}),
+                        2400,
+                        1900,
+                    )
+                }
+                // Step 3: model tries shell bypass `sed -n '75,90p' src/viewer_client.rs`
+                2 => {
+                    let req_str = req_json.to_string();
+                    assert!(
+                        req_str.contains("invalid_anchor") && req_str.contains("80#"),
+                        "invalid_anchor receipt must include live 80#<hash> snippet: {req_str}"
+                    );
+                    call_sse(
+                        "sh_sed",
+                        "run_shell",
+                        json!({"command": "sed -n '75,90p' src/viewer_client.rs"}),
+                        2900,
+                        2300,
+                    )
+                }
+                // Step 4: verify shell bypass hint was appended, then call read_file (even without anchors:true!)
+                3 => {
+                    let sh_out = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    assert!(
+                        sh_out.contains("read_file") && sh_out.contains("行号#哈希"),
+                        "run_shell sed on failed file must append read_file anchor hint: {sh_out}"
+                    );
+                    call_sse(
+                        "rf2",
+                        "read_file",
+                        json!({"path": "src/viewer_client.rs"}),
+                        3400,
+                        2800,
+                    )
+                }
+                // Step 5: verify rf2 was NOT intercepted ("未变更复用") and returned verbatim anchored text!
+                // Now repeat read_file(anchors=true) -> MUST be deduplicated since verbatim anchored text IS in context!
+                4 => {
+                    let rf2_out = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    let parsed: Value = serde_json::from_str(rf2_out).unwrap();
+                    assert_ne!(
+                        parsed["deduplicated"], true,
+                        "re-read after distillation & edit failure must NOT be deduplicated: {rf2_out}"
+                    );
+                    assert_ne!(
+                        parsed["distilled"], true,
+                        "recovery re-read must deliver verbatim anchored text, not distilled stub: {rf2_out}"
+                    );
+                    assert_eq!(parsed["anchors"], true);
+                    assert!(
+                        parsed["text"].as_str().unwrap().contains("80#"),
+                        "recovery re-read must contain 80#<hash>| anchor"
+                    );
+                    call_sse(
+                        "rf3_dup",
+                        "read_file",
+                        json!({"path": "src/viewer_client.rs", "anchors": true}),
+                        5000,
+                        3300,
+                    )
+                }
+                // Step 6: verify rf3_dup WAS deduplicated; now request a new explicit offset -> must NOT be deduplicated!
+                5 => {
+                    let rf3_out = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    let parsed: Value = serde_json::from_str(rf3_out).unwrap();
+                    assert_eq!(
+                        parsed["deduplicated"], true,
+                        "verbatim anchored read still in context MUST be deduplicated: {rf3_out}"
+                    );
+                    call_sse(
+                        "rf4_range",
+                        "read_file",
+                        json!({"path": "src/viewer_client.rs", "anchors": true, "offset": 400}),
+                        5200,
+                        4900,
+                    )
+                }
+                // Step 7: verify rf4_range was NOT deduplicated, then submit valid propose_edits with anchor from rf2!
+                6 => {
+                    let rf4_out = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    let parsed: Value = serde_json::from_str(rf4_out).unwrap();
+                    assert_ne!(
+                        parsed["deduplicated"], true,
+                        "explicit new offset range must NOT be deduplicated: {rf4_out}"
+                    );
+                    let req_str = req_json.to_string();
+                    let pos = req_str
+                        .find("80#")
+                        .expect("verbatim anchored text must contain 80#<hash>");
+                    let fresh_anchor = &req_str[pos..pos + 5];
+                    call_sse(
+                        "pe_ok",
+                        "propose_edits",
+                        json!({"changes":[{"path":"src/viewer_client.rs","edits":[{"op":"replace","start_anchor":fresh_anchor,"content":"    pub cmd_tx: mpsc::Sender<String>,"}]}]}),
+                        5800,
+                        5100,
+                    )
+                }
+                _ => sse(&[
+                    json!({"type":"response.output_text.delta","delta":"deadlock broken and edited"}),
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {
+                                "input_tokens": 6000,
+                                "output_tokens": 20,
+                                "input_tokens_details": {"cached_tokens": 5700}
+                            },
+                            "output": [{"type":"message","content":[{"type":"output_text","text":"deadlock broken and edited"}]}]
+                        }
+                    }),
+                ]),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        raw_reqs
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, workspace.path(), &[]).unwrap();
+    policy
+        .configure_retrieval(true, true, storage.path())
+        .unwrap();
+    policy.enable_project_files().unwrap();
+    policy.require_approval(|_, tx| {
+        let _ = tx.send(true);
+        Ok(())
+    });
+    policy.enable_shell().unwrap();
+    policy.enable_observation_store(Arc::new(ObservationStore::new_memory()));
+    policy.set_ingress_config(IngressConfig {
+        enabled: true,
+        threshold_bytes: 4096,
+        file_read_threshold_bytes: 4096,
+        distill_aux: false,
+    });
+    policy.set_freeze_tools(true);
+
+    let home = storage.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&home)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&home, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let drifts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drift_sink = drifts.clone();
+    let loop_guards = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lg_sink = loop_guards.clone();
+    policy.observe_extended(Arc::new(move |diag| match diag {
+        ExtendedDiagnostic::PrefixDrift(d) => {
+            drift_sink
+                .lock()
+                .unwrap()
+                .push(format!("step{}:{}", d.step, d.segment));
+        }
+        ExtendedDiagnostic::LoopGuard { call_id, kind, .. } => {
+            lg_sink.lock().unwrap().push(format!("{call_id}:{kind}"));
+        }
+        _ => {}
+    }));
+
+    let msgs = vec![json!({"role": "user", "content": "修复 viewer_client.rs cmd_tx"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 12,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let raw_reqs = server.join().unwrap();
+    assert_eq!(raw_reqs.len(), 8);
+    assert_strict_append_only_prefix(&raw_reqs);
+    assert!(
+        drifts.lock().unwrap().is_empty(),
+        "unexpected PrefixDrift: {:?}",
+        drifts.lock().unwrap()
+    );
+    // ONLY `rf3_dup` (when verbatim anchored text was genuinely in context) was deduplicated!
+    assert_eq!(
+        *loop_guards.lock().unwrap(),
+        vec!["rf3_dup:redundant_read".to_owned()]
+    );
+    assert_eq!(
+        final_msgs.last().unwrap()["content"],
+        json!("deadlock broken and edited")
+    );
+    assert!(
+        std::fs::read_to_string(&viewer_file)
+            .unwrap()
+            .contains("pub cmd_tx: mpsc::Sender<String>,")
+    );
+    policy.revoke();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn stage1_masked_read_followed_by_stale_anchor_rereads_anchors_and_read_observation_syncs_disk() {
+    use dimo_core::runtime::{ExtendedDiagnostic, IngressConfig, ObservationStore};
+    use dimo_core::tools::ProposalDecision;
+    use std::sync::Arc;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let src_dir = workspace.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // Create 3 files (~9.5 KiB each) so reading all 3 crosses our 7k-token (28 KiB) soft cap
+    // cleanly on Step 3 and triggers Stage 1 AST skeleton masking (WITHOUT ingress distillation).
+    for name in ["mod_a.rs", "mod_b.rs", "mod_c.rs"] {
+        let mut src = format!(
+            "pub struct {}Cfg {{ pub limit: usize }}\n",
+            name.trim_end_matches(".rs")
+        );
+        for i in 2..=140 {
+            if name == "mod_a.rs" && i == 42 {
+                src.push_str("    pub const QUEUE_MODE: &str = \"unbounded\";\n");
+            } else {
+                src.push_str(&format!(
+                    "    let pad_{i} = {i}; // padding line for stage1 masking regression\n"
+                ));
+            }
+        }
+        std::fs::write(src_dir.join(name), src).unwrap();
+    }
+
+    let call_sse = |call_id: &str, name: &str, args: Value, inp: u64, cached: u64| {
+        sse(&[json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "input_tokens": inp,
+                    "output_tokens": 30,
+                    "input_tokens_details": {"cached_tokens": cached}
+                },
+                "output": [{
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args.to_string()
+                }]
+            }
+        })])
+    };
+
+    let mod_a_path = src_dir.join("mod_a.rs");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut obs_id_captured = String::new();
+        for step in 0..8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req_bytes = read_http_request(&mut stream);
+            let req_json: Value = serde_json::from_slice(&req_bytes).unwrap();
+
+            let body = match step {
+                0 => call_sse(
+                    "ra",
+                    "read_file",
+                    json!({"path": "src/mod_a.rs", "anchors": true}),
+                    3000,
+                    0,
+                ),
+                1 => call_sse(
+                    "rb",
+                    "read_file",
+                    json!({"path": "src/mod_b.rs", "anchors": true}),
+                    6000,
+                    2900,
+                ),
+                2 => call_sse(
+                    "rc",
+                    "read_file",
+                    json!({"path": "src/mod_c.rs", "anchors": true}),
+                    9000,
+                    5900,
+                ),
+                // By step 3, Stage 1 AST skeleton masking has masked `ra` (mod_a.rs)!
+                // Extract the archived `obs_...` handle for mod_a.rs and trigger stale_anchor failure first.
+                3 => {
+                    let req_str = req_json.to_string();
+                    assert!(
+                        req_str.contains("ast_skeleton"),
+                        "expected Stage 1 AST masking to mask earlier read_file: {req_str}"
+                    );
+                    obs_id_captured = req_json["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|item| item["output"].as_str())
+                        .filter_map(|out| serde_json::from_str::<Value>(out).ok())
+                        .find(|v| v["masked"] == true && v["path"] == "src/mod_a.rs")
+                        .and_then(|v| v["obs_id"].as_str().map(str::to_owned))
+                        .expect("expected masked src/mod_a.rs observation handle");
+                    call_sse(
+                        "pe_stale",
+                        "propose_edits",
+                        json!({"changes":[{"path":"src/mod_a.rs","edits":[{"op":"replace","start_anchor":"42#zz","content":"    pub const QUEUE_MODE: &str = \"bounded\";"}]}]}),
+                        5000,
+                        0,
+                    )
+                }
+                // Step 4: Re-read mod_a.rs -> MUST NOT be deduplicated ("未变更复用"), must return fresh anchored text!
+                4 => call_sse(
+                    "ra_reread",
+                    "read_file",
+                    json!({"path": "src/mod_a.rs", "anchors": true}),
+                    5500,
+                    4800,
+                ),
+                // Step 5: Verify ra_reread returned verbatim anchored text, then apply valid edit using 42#<hash>!
+                5 => {
+                    let ra2 = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    let parsed: Value = serde_json::from_str(ra2).unwrap();
+                    assert_ne!(
+                        parsed["deduplicated"], true,
+                        "re-read after Stage 1 AST masking + stale_anchor must NOT be deduplicated: {ra2}"
+                    );
+                    assert_eq!(parsed["anchors"], true);
+                    let text = parsed["text"].as_str().unwrap();
+                    let pos = text.find("42#").expect("reread must contain 42#<hash>|");
+                    let fresh_anchor = &text[pos..pos + 5];
+                    call_sse(
+                        "pe_ok",
+                        "propose_edits",
+                        json!({"changes":[{"path":"src/mod_a.rs","edits":[{"op":"replace","start_anchor":fresh_anchor,"content":"    pub const QUEUE_MODE: &str = \"bounded\";"}]}]}),
+                        8500,
+                        5400,
+                    )
+                }
+                // Step 6: Now call read_observation on the OLD archived obs_id_captured AFTER disk changed!
+                // Must warn versionChanged and return CURRENT disk anchor for line 42 (`bounded`)!
+                6 => call_sse(
+                    "ro_post_edit",
+                    "read_observation",
+                    json!({"id": obs_id_captured, "line_range": [40, 44]}),
+                    9000,
+                    8300,
+                ),
+                _ => {
+                    let ro = req_json["input"].as_array().unwrap().last().unwrap()["output"]
+                        .as_str()
+                        .unwrap();
+                    let parsed: Value = serde_json::from_str(ro).unwrap();
+                    assert_eq!(parsed["anchors"], true);
+                    assert_eq!(parsed["versionChanged"], true);
+                    assert!(
+                        parsed["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("QUEUE_MODE: &str = \"bounded\""),
+                        "read_observation after disk edit must return current disk lines with anchors: {ro}"
+                    );
+                    assert!(parsed["text"].as_str().unwrap().contains("42#"));
+                    sse(&[
+                        json!({"type":"response.output_text.delta","delta":"stage1 recovery verified"}),
+                        json!({
+                            "type": "response.completed",
+                            "response": {
+                                "status": "completed",
+                                "usage": {
+                                    "input_tokens": 9200,
+                                    "output_tokens": 20,
+                                    "input_tokens_details": {"cached_tokens": 8900}
+                                },
+                                "output": [{"type":"message","content":[{"type":"output_text","text":"stage1 recovery verified"}]}]
+                            }
+                        }),
+                    ])
+                }
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, workspace.path(), &[]).unwrap();
+    policy
+        .configure_retrieval(true, true, storage.path())
+        .unwrap();
+    policy.enable_project_files().unwrap();
+    policy.enable_observation_store(Arc::new(ObservationStore::new_memory()));
+    policy.set_ingress_config(IngressConfig {
+        enabled: true,
+        threshold_bytes: 24 * 1024,
+        file_read_threshold_bytes: 24 * 1024,
+        distill_aux: false,
+    });
+    policy.set_context_soft_cap(Some(7_000)); // 28 KiB soft cap: triggers Stage 1 AST masking after all 3 reads (~30 KiB)
+    policy.set_freeze_tools(true);
+
+    let home = storage.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        let preview = proposal.preview(&home)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&home, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let stage1_hits = Arc::new(Mutex::new(0usize));
+    let s1_sink = stage1_hits.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::Stage1Compacted { .. } = diag {
+            *s1_sink.lock().unwrap() += 1;
+        }
+    }));
+
+    let msgs = vec![json!({"role": "user", "content": "检查三个模块并修改 mod_a.rs 第 42 行"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 200_000,
+        policy: &policy,
+        max_turns: 12,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    server.join().unwrap();
+
+    assert!(*stage1_hits.lock().unwrap() >= 1);
+    assert_eq!(
+        final_msgs.last().unwrap()["content"],
+        json!("stage1 recovery verified")
+    );
+    assert!(
+        std::fs::read_to_string(&mod_a_path)
+            .unwrap()
+            .contains("QUEUE_MODE: &str = \"bounded\";")
+    );
+    policy.revoke();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn edit_failure_missing_hash_snippet_enables_single_shot_retry_without_reread() {
+    use dimo_core::runtime::{IngressConfig, ObservationStore};
+    use dimo_core::tools::ProposalDecision;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let src_dir = workspace.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let file_path = src_dir.join("client.rs");
+    let mut lines = Vec::with_capacity(120);
+    for i in 1..=120 {
+        if i == 80 {
+            lines.push("    pub cmd_tx: mpsc::UnboundedSender<String>,".to_owned());
+        } else {
+            lines.push(format!("// client filler line {i:03} for single-shot anchor retry"));
+        }
+    }
+    std::fs::write(&file_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let call_sse = |call_id: &str, name: &str, args: Value, inp: u64, cached: u64| {
+        sse(&[json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "input_tokens": inp,
+                    "output_tokens": 30,
+                    "input_tokens_details": {"cached_tokens": cached}
+                },
+                "output": [{
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args.to_string()
+                }]
+            }
+        })])
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for step in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req_bytes = read_http_request(&mut stream);
+            let req_json: Value = serde_json::from_slice(&req_bytes).unwrap();
+            let body = match step {
+                // Step 1: initial read_file (distilled into obs_*)
+                0 => call_sse(
+                    "rf1",
+                    "read_file",
+                    json!({"path": "src/client.rs", "anchors": true}),
+                    2000,
+                    0,
+                ),
+                // Step 2: model proposes edit with bare line number `"80"` (`需要 行号#哈希`)
+                1 => call_sse(
+                    "pe_missing_hash",
+                    "propose_edits",
+                    json!({"changes":[{"path":"src/client.rs","edits":[{"op":"replace","start_anchor":"80","content":"    pub cmd_tx: mpsc::Sender<String>,"}]}]}),
+                    2400,
+                    1900,
+                ),
+                // Step 3: extract `80#<hash>` directly from the EditValidationFailure snippet and succeed in ONE retry (no second read_file)!
+                2 => {
+                    let req_str = req_json.to_string();
+                    assert!(
+                        req_str.contains("需要 行号#哈希") && req_str.contains("invalid_anchor"),
+                        "expected invalid_anchor receipt: {req_str}"
+                    );
+                    assert!(
+                        req_str.contains("65#") && req_str.contains("80#") && req_str.contains("95#"),
+                        "expected ±15..30 line anchored snippet around line 80: {req_str}"
+                    );
+                    let pos = req_str.find("80#").unwrap();
+                    let fresh_anchor = &req_str[pos..pos + 5];
+                    call_sse(
+                        "pe_retry_ok",
+                        "propose_edits",
+                        json!({"changes":[{"path":"src/client.rs","edits":[{"op":"replace","start_anchor":fresh_anchor,"content":"    pub cmd_tx: mpsc::Sender<String>,"}]}]}),
+                        3000,
+                        2300,
+                    )
+                }
+                _ => sse(&[
+                    json!({"type":"response.output_text.delta","delta":"single-shot retry succeeded"}),
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {
+                                "input_tokens": 3300,
+                                "output_tokens": 20,
+                                "input_tokens_details": {"cached_tokens": 2900}
+                            },
+                            "output": [{"type":"message","content":[{"type":"output_text","text":"single-shot retry succeeded"}]}]
+                        }
+                    }),
+                ]),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, workspace.path(), &[]).unwrap();
+    policy
+        .configure_retrieval(true, true, storage.path())
+        .unwrap();
+    policy.enable_project_files().unwrap();
+    policy.enable_observation_store(Arc::new(ObservationStore::new_memory()));
+    policy.set_ingress_config(IngressConfig {
+        enabled: true,
+        threshold_bytes: 4096,
+        file_read_threshold_bytes: 4096,
+        distill_aux: false,
+    });
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let approvals_c = approvals.clone();
+    let home = storage.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        approvals_c.fetch_add(1, Ordering::SeqCst);
+        let preview = proposal.preview(&home)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&home, Some(&token))?;
+        let _ = responder.send(ProposalDecision::Applied {
+            receipt: format!("Applied {}", applied["id"].as_str().unwrap()),
+        });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role": "user", "content": "修改 client.rs 第 80 行"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    server.join().unwrap();
+
+    assert_eq!(approvals.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        final_msgs.last().unwrap()["content"],
+        json!("single-shot retry succeeded")
+    );
+    assert!(
+        std::fs::read_to_string(&file_path)
+            .unwrap()
+            .contains("pub cmd_tx: mpsc::Sender<String>,")
+    );
+    policy.revoke();
+}
