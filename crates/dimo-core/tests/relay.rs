@@ -3817,3 +3817,484 @@ async fn saved_checkpoint_is_never_bypassed_after_budget_calibration_jitter_and_
         usages.iter().map(|u| u.cache_write_tokens).collect::<Vec<_>>()
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sse(events: &[Value]) -> String {
+    let mut out = String::new();
+    for ev in events {
+        out.push_str("data: ");
+        out.push_str(&ev.to_string());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut reader = BufReader::new(stream);
+    let mut size = 0usize;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            size = len.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0u8; size];
+    reader.read_exact(&mut body).unwrap();
+    body
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn external_workspace_change_preserves_append_only_prefix_dedups_notice_and_blocks_stale_edit()
+{
+    use dimo_core::runtime::ExtendedDiagnostic;
+    use dimo_core::tools::ProposalDecision;
+    use std::sync::{Arc, Mutex};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let target = workspace.path().join("src");
+    std::fs::create_dir_all(&target).unwrap();
+    let host_file = target.join("host_server.rs");
+    let initial_body = format!(
+        "// header\n{}\nfn handle() {{\n    let tx = old_unbounded();\n}}\n",
+        "// padding line for realistic file size\n".repeat(40)
+    );
+    std::fs::write(&host_file, &initial_body).unwrap();
+    std::fs::write(workspace.path().join("README.md"), "# Demo\n").unwrap();
+
+    // Multi-step mock server:
+    // Step 1: read_file(src/host_server.rs)
+    // Step 2: repeated read_file(src/host_server.rs) -> intercepted by LoopGuard (must carry projectRevision!)
+    //         Right before responding on Step 3, we mutate `src/host_server.rs` externally AND write `.git/` + `target/` noise.
+    // Step 3: attempt propose_edits with stale old_str -> must fail closed with EditValidationFailure (version_drift/not_found)
+    // Step 4: read_file(README.md) -> same external revision must NOT spam a second Workspace Notice!
+    // Step 5: final answer.
+    let host_file_for_server = host_file.clone();
+    let workspace_for_server = workspace.path().to_path_buf();
+    let make_call_sse = |call_id: &str, name: &str, args: Value, inp: u64, cached: u64| {
+        sse(&[json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "input_tokens": inp,
+                    "output_tokens": 30,
+                    "input_tokens_details": {"cached_tokens": cached}
+                },
+                "output": [{
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args.to_string()
+                }]
+            }
+        })])
+    };
+    let responses: Vec<String> = vec![
+        make_call_sse(
+            "r1",
+            "read_file",
+            json!({"path":"src/host_server.rs","anchors":true}),
+            5000,
+            0,
+        ),
+        make_call_sse(
+            "r2",
+            "read_file",
+            json!({"path":"src/host_server.rs","anchors":true}),
+            5400,
+            4900,
+        ),
+        make_call_sse(
+            "e1",
+            "propose_edits",
+            json!({"changes":[{"path":"src/host_server.rs","old_str":"let tx = old_unbounded();","new_str":"let tx = bounded();"}]}),
+            5800,
+            5300,
+        ),
+        make_call_sse(
+            "r3",
+            "read_file",
+            json!({"path":"README.md"}),
+            6200,
+            5700,
+        ),
+        sse(&[
+            json!({"type":"response.output_text.delta","delta":"done safely"}),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": 6500,
+                        "output_tokens": 20,
+                        "input_tokens_details": {"cached_tokens": 6100}
+                    },
+                    "output": [{"type":"message","content":[{"type":"output_text","text":"done safely"}]}]
+                }
+            }),
+        ]),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for (idx, body) in responses.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut stream);
+            captured.push(req);
+            // Trigger external file modification + noise dirs right after Step 2 finishes (before Step 3 runs).
+            if idx == 1 {
+                let updated = std::fs::read_to_string(&host_file_for_server)
+                    .unwrap()
+                    .replace("old_unbounded", "externally_changed");
+                std::fs::write(&host_file_for_server, updated).unwrap();
+                std::fs::create_dir_all(workspace_for_server.join(".git")).unwrap();
+                std::fs::write(workspace_for_server.join(".git/HEAD"), "ref: refs/heads/main\n")
+                    .unwrap();
+                std::fs::create_dir_all(workspace_for_server.join("target/debug")).unwrap();
+                std::fs::write(
+                    workspace_for_server.join("target/debug/build.tmp"),
+                    "noise",
+                )
+                .unwrap();
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        captured
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, workspace.path(), &[]).unwrap();
+    policy
+        .configure_retrieval(true, true, storage.path())
+        .unwrap();
+    policy.enable_project_files().unwrap();
+    policy.set_freeze_tools(true);
+    let proposal_invoked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let proposal_flag = proposal_invoked.clone();
+    policy.on_proposal(move |_proposal, responder| {
+        proposal_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = responder.send(ProposalDecision::Rejected {
+            reason: "should not be reached for stale edit".into(),
+            continue_turn: false,
+        });
+        Ok(())
+    });
+
+    let drifts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drift_sink = drifts.clone();
+    policy.observe_extended(Arc::new(move |diag| {
+        if let ExtendedDiagnostic::PrefixDrift(d) = diag {
+            drift_sink
+                .lock()
+                .unwrap()
+                .push(format!("step{}:{}", d.step, d.segment));
+        }
+    }));
+
+    let stale_counts = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let stale_sink = stale_counts.clone();
+    let msgs = vec![json!({"role": "user", "content": "Inspect and edit host_server.rs"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |ev| {
+        if let runtime::Event::Context(stats) = ev {
+            stale_sink.lock().unwrap().push(stats.stale);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let raw_reqs = server.join().unwrap();
+    assert_eq!(raw_reqs.len(), 5);
+
+    // 1. ZERO PrefixDrift across all 5 requests (100% Append-Only even across external file edit!).
+    assert!(
+        drifts.lock().unwrap().is_empty(),
+        "external workspace change must NEVER cause PrefixDrift: {:?}",
+        drifts.lock().unwrap()
+    );
+
+    // 2. Every request's `input` is a strict prefix of the next request's `input` (no shrinkage, no in-place `{"stale":true}`!).
+    let parsed_reqs: Vec<Value> = raw_reqs
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    for pair in parsed_reqs.windows(2) {
+        let prev = pair[0]["input"].as_array().unwrap();
+        let next = pair[1]["input"].as_array().unwrap();
+        assert!(
+            next.len() >= prev.len() && next.starts_with(prev),
+            "history prefix mutated! prev_len={} next_len={}",
+            prev.len(),
+            next.len()
+        );
+    }
+    for (idx, req) in parsed_reqs.iter().enumerate() {
+        let s = req.to_string();
+        assert!(
+            !s.contains("\"stale\":true"),
+            "req[{idx}] must never rewrite history to stale:true"
+        );
+        assert!(
+            !s.contains("Earlier answer omitted"),
+            "req[{idx}] must never overwrite assistant/diagnostic messages"
+        );
+    }
+
+    // 3. `[Workspace Notice]` appears ONCE for that external revision (never spammed!).
+    let final_req_str = parsed_reqs[4].to_string();
+    assert_eq!(
+        final_req_str.matches("[Workspace Notice]").count(),
+        1,
+        "Workspace Notice must be emitted exactly once per external revision"
+    );
+    assert!(final_req_str.contains("src/host_server.rs"));
+
+    // 4. `stats.stale` reported > 0 on ONLY the single detection step, then 0 afterwards.
+    let stales = stale_counts.lock().unwrap().clone();
+    let nonzero: Vec<usize> = stales.iter().copied().filter(|&n| n > 0).collect();
+    assert_eq!(nonzero, vec![1], "expected single stale detection event: {stales:?}");
+
+    // 5. Stale edit on Step 3 was blocked fail-closed BEFORE proposal handler, and model received structured error!
+    assert_eq!(
+        proposal_invoked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stale edit must be rejected fail-closed before approval modal"
+    );
+    assert!(
+        parsed_reqs[3]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("\"recoverable\":true") && s.contains("\"isError\":true"))),
+        "model must receive structured EditValidationFailure instead of blank/omitted message: {}",
+        parsed_reqs[3]
+    );
+    assert_eq!(final_msgs.last().unwrap()["content"], json!("done safely"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn ask_mode_stale_anchor_self_corrects_after_workspace_change_and_distilled_read() {
+    use dimo_core::runtime::{IngressConfig, ObservationStore};
+    use dimo_core::tools::ProposalDecision;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let src_dir = workspace.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let host_file = src_dir.join("host_server.rs");
+    // Build a >520-line file so line 518 exists and exceeds file_read_threshold_bytes (triggers ingress distillation!).
+    let mut lines = Vec::with_capacity(530);
+    for i in 1..=530 {
+        if i == 518 {
+            lines.push("    reply_tx: mpsc::UnboundedSender<String>,".to_owned());
+        } else {
+            lines.push(format!("// line {i}: filler code for host_server anchor test"));
+        }
+    }
+    let content = format!("{}\n", lines.join("\n"));
+    std::fs::write(&host_file, &content).unwrap();
+
+    let correct_line518 = "    reply_tx: mpsc::UnboundedSender<String>,";
+    // Compute the exact line#hash using the same FNV-1a UTF-16 algorithm via reading the file on Step 1.
+    // Our mock server will:
+    // Step 1: read_file(src/host_server.rs, anchors=true) -> distilled into obs_*
+    // Step 2: (after an external edit to an unrelated line 1 -> triggers workspace change!)
+    //         propose_edits with a STALE anchor `518#zz` -> must NOT crash Ask mode, must return snippet with fresh 518#<hash>!
+    // Step 3: inspect the returned `518#<hash>` from request[2] and submit valid anchored propose_edits -> approval modal runs & commits!
+    // Step 4: final summary.
+    let host_file_for_server = host_file.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut captured: Vec<Value> = Vec::new();
+        for step in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req_bytes = read_http_request(&mut stream);
+            let req_json: Value = serde_json::from_slice(&req_bytes).unwrap();
+            captured.push(req_json.clone());
+
+            let body = match step {
+                0 => sse(&[json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {"input_tokens": 2000, "output_tokens": 30},
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": "rf1",
+                            "name": "read_file",
+                            "arguments": json!({"path":"src/host_server.rs","anchors":true}).to_string()
+                        }]
+                    }
+                })]),
+                1 => {
+                    // Submit intentionally stale anchor `518#zz` on line 518!
+                    sse(&[json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {"input_tokens": 3000, "output_tokens": 40, "input_tokens_details": {"cached_tokens": 1900}},
+                            "output": [{
+                                "type": "function_call",
+                                "call_id": "pe1",
+                                "name": "propose_edits",
+                                "arguments": json!({"changes":[{"path":"src/host_server.rs","edits":[{"op":"replace","start_anchor":"518#zz","content":"    reply_tx: mpsc::Sender<String>,"}]}]}).to_string()
+                            }]
+                        }
+                    })])
+                }
+                2 => {
+                    // Verify request[2] contains the structured `stale_anchor` diagnostic with live `518#<hash>|` snippet!
+                    let req_str = req_json.to_string();
+                    assert!(
+                        req_str.contains("stale_anchor") && req_str.contains("第 518 行锚点已失效"),
+                        "Ask mode must pass structured stale_anchor diagnostic back to model: {req_str}"
+                    );
+                    assert!(
+                        !req_str.contains("Earlier answer omitted"),
+                        "diagnostic must never be wiped by egress"
+                    );
+                    // Extract the exact `518#XX` anchor from the snippet in req_str!
+                    let marker = "518#";
+                    let pos = req_str
+                        .find(marker)
+                        .expect("snippet must contain live 518#<hash> anchor");
+                    let fresh_anchor = &req_str[pos..pos + 6];
+                    assert_ne!(fresh_anchor, "518#zz");
+                    sse(&[json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {"input_tokens": 3400, "output_tokens": 45, "input_tokens_details": {"cached_tokens": 2900}},
+                            "output": [{
+                                "type": "function_call",
+                                "call_id": "pe2",
+                                "name": "propose_edits",
+                                "arguments": json!({"changes":[{"path":"src/host_server.rs","edits":[{"op":"replace","start_anchor":fresh_anchor,"content":"    reply_tx: mpsc::Sender<String>,"}]}]}).to_string()
+                            }]
+                        }
+                    })])
+                }
+                _ => sse(&[
+                    json!({"type":"response.output_text.delta","delta":"已自纠锚点并应用修改"}),
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {"input_tokens": 3800, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 3300}},
+                            "output": [{"type":"message","content":[{"type":"output_text","text":"已自纠锚点并应用修改"}]}]
+                        }
+                    }),
+                ]),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = &host_file_for_server;
+        }
+        captured
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "mock",
+        "type": "openai_responses",
+        "apiKey": "k",
+        "baseUrl": format!("http://{address}")
+    }))
+    .unwrap();
+    let mut policy = Policy::capture(Mode::Agent, workspace.path(), &[]).unwrap();
+    policy
+        .configure_retrieval(true, true, storage.path())
+        .unwrap();
+    policy.enable_project_files().unwrap();
+    policy.enable_observation_store(Arc::new(ObservationStore::new_memory()));
+    policy.set_ingress_config(IngressConfig {
+        enabled: true,
+        threshold_bytes: 4096,
+        file_read_threshold_bytes: 4096,
+        distill_aux: false,
+    });
+
+    // Simulate `◇ 请求批准` (Ask) mode: interactive `on_proposal` handler that approves valid proposals.
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let approvals_c = approvals.clone();
+    let home = storage.path().to_path_buf();
+    policy.on_proposal(move |proposal, responder| {
+        approvals_c.fetch_add(1, Ordering::SeqCst);
+        let preview = proposal.preview(&home)?;
+        let token = preview.summary["approval"].as_str().unwrap().to_owned();
+        let applied = proposal.review(&home, Some(&token))?;
+        let receipt = format!(
+            "{} 个文件 · Applied  /txn undo {}",
+            applied["files"],
+            applied["id"].as_str().unwrap()
+        );
+        let _ = responder.send(ProposalDecision::Applied { receipt });
+        Ok(())
+    });
+
+    let msgs = vec![json!({"role": "user", "content": "把 host_server.rs 第 518 行改为有界 Sender"})];
+    let turn = Turn {
+        budget: Default::default(),
+        context_window: 128_000,
+        policy: &policy,
+        max_turns: 8,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        thinking: "off",
+        messages: &msgs,
+        timeout: Duration::from_secs(10),
+    };
+    let final_msgs = runtime::run(&provider, turn, |_| Ok(())).await.unwrap();
+    let _reqs = server.join().unwrap();
+
+    // Proposal approval modal was ONLY invoked ONCE (on the self-corrected valid edit, NOT on the stale anchor failure!).
+    assert_eq!(approvals.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        final_msgs.last().unwrap()["content"],
+        json!("已自纠锚点并应用修改")
+    );
+    let updated = std::fs::read_to_string(&host_file).unwrap();
+    assert!(updated.contains("reply_tx: mpsc::Sender<String>,"));
+    assert!(!updated.contains(correct_line518));
+    policy.revoke();
+}

@@ -1553,7 +1553,7 @@ impl App {
                     "尚无请求".to_owned()
                 } else {
                     format!(
-                        "预计输入上限 {} tokens · 最近请求 {} / {} 字节{}{}\n历史简编 {} 条（{}） · 去重 {} 条 · 已隔离旧版本 {} 条\n本轮模型报告：输入 {} tokens · 缓存命中 {}{}",
+                        "预计输入上限 {} tokens · 最近请求 {} / {} 字节{}{}\n历史简编 {} 条（{}） · 去重 {} 条 · 外部变更提示 {} 处\n本轮模型报告：输入 {} tokens · 缓存命中 {}{}",
                         self.context.input_tokens_limit,
                         self.context.used,
                         self.context.limit,
@@ -1699,11 +1699,14 @@ impl App {
             }
             runtime::Event::Context(stats) => {
                 self.telemetry.record_context_stats(stats);
-                if stats.stale > self.context.stale {
+                if stats.stale > 0 {
                     self.feed.notice(
                         "项目已变化",
                         self.theme.warn,
-                        "旧版本工具结果已隔离，需要时将重新检索。",
+                        &format!(
+                            "检测到 {} 个已读文件发生外部变更，已在上下文尾部追加提示（保留历史缓存前缀）。",
+                            stats.stale
+                        ),
                         &self.theme,
                     );
                 }
@@ -3571,6 +3574,120 @@ mod tests {
             terminal.draw(|frame| app.draw(frame, chat))?;
             let rendered_err = screen(terminal).join("\n");
             assert!(rendered_err.contains("1项异常"), "genuine recoverableError must show 1项异常: {rendered_err}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn distilled_read_file_line_count_edit_separation_and_deduped_stale_notice() -> Result<()> {
+        with_screen(|app, chat, terminal| {
+            // 1. Distilled read_file (no `text` field, has `rawLines: 1396`) must show 1396 行 (NEVER 1 行!).
+            //    read_observation must be counted under `读取` (NOT `其他`) with 0 项异常.
+            let rf = dimo_core::tools::Call {
+                id: "rf1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path":"src/host_server.rs","anchors":true}),
+            };
+            let ro = dimo_core::tools::Call {
+                id: "ro1".into(),
+                name: "read_observation".into(),
+                arguments: json!({"id":"obs_bdf8fb03ac1a","line_range":[516,525]}),
+            };
+            let rf_out = json!({
+                "distilled": true,
+                "obs_id": "obs_bdf8fb03ac1a",
+                "rawLines": 1396,
+                "offset": 0,
+                "total_bytes": 49120,
+                "next_offset": null,
+                "anchors": true,
+                "astSkeleton": ["L516-L645 async fn handle_relay_rpc("]
+            })
+            .to_string();
+            let ro_out = json!({
+                "id": "obs_bdf8fb03ac1a",
+                "lineRange": [516, 525],
+                "linesReturned": 10,
+                "text": "518#gh|     reply_tx: mpsc::UnboundedSender<String>,\n"
+            })
+            .to_string();
+
+            app.update(runtime::Event::Tool(&rf, false));
+            app.update(runtime::Event::ToolResult(&rf, &rf_out));
+            app.update(runtime::Event::Tool(&ro, false));
+            app.update(runtime::Event::ToolResult(&ro, &ro_out));
+
+            // 2. Recoverable `propose_edits` anchor self-correction must render standalone and NOT pollute
+            //    the exploration group as `其他 1 次 · 1 项异常`!
+            let pe = dimo_core::tools::Call {
+                id: "pe1".into(),
+                name: "propose_edits".into(),
+                arguments: json!({"changes":[{"path":"src/host_server.rs"}]}),
+            };
+            let pe_out = json!({
+                "type": "tool_result",
+                "toolCallId": "pe1",
+                "toolName": "propose_edits",
+                "isError": true,
+                "recoverable": true,
+                "applied": false,
+                "error": {
+                    "path": "src/host_server.rs",
+                    "reason": "第 518 行锚点已失效",
+                    "suggestion": "请使用最新 snippet 行锚点重试"
+                }
+            })
+            .to_string();
+            app.update(runtime::Event::Tool(&pe, false));
+            app.handle_diagnostic(Diagnostic {
+                version: 1,
+                step: 2,
+                attempt: 1,
+                summary: false,
+                detail: DiagDetail::ToolState {
+                    call_id: "pe1".into(),
+                    state: "recoverableError",
+                    duration_ms: 0,
+                    truncated: false,
+                    next_offset: None,
+                    local_cache_hit: false,
+                },
+            });
+            app.update(runtime::Event::ToolResult(&pe, &pe_out));
+
+            // 3. `Event::Context` with stale=1 followed by stale=0 emits `项目已变化` ONCE, not repeatedly.
+            let mut stats_changed = runtime::ContextStats::default();
+            stats_changed.stale = 1;
+            app.update(runtime::Event::Context(stats_changed));
+            let stats_clean = runtime::ContextStats::default();
+            app.update(runtime::Event::Context(stats_clean));
+
+            terminal.draw(|frame| app.draw(frame, chat))?;
+            let rendered = screen(terminal).join("\n");
+            assert!(
+                rendered.contains("已完成2项探索") && rendered.contains("读取2文件"),
+                "read_file + read_observation must fold as 读取2文件 (no 其他): {rendered}"
+            );
+            assert!(
+                !rendered.contains("其他") && !rendered.contains("项异常"),
+                "propose_edits must not pollute exploration group with 其他/项异常: {rendered}"
+            );
+            assert!(
+                rendered.contains("propose_edits") && rendered.contains("自纠重试中"),
+                "recoverable propose_edits should render standalone retry line: {rendered}"
+            );
+            assert_eq!(
+                rendered.matches("项目已变化").count(),
+                1,
+                "workspace change notice must appear exactly once: {rendered}"
+            );
+
+            // Check read_file detail summary shows 1396 行 (not 1 行!)
+            let rf_single = view::summarize_tool_for_test("read_file", "src/host_server.rs", &rf_out, &app.theme);
+            assert!(
+                rf_single.contains("1396 行") && !rf_single.contains(" 1 行"),
+                "distilled read_file must show rawLines (1396 行), got: {rf_single}"
+            );
             Ok(())
         })
     }

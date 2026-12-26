@@ -29,79 +29,139 @@ impl Policy {
         let _ = receiver.wait_for(|revoked| *revoked).await;
     }
 
-    pub(crate) async fn current_view<'history>(
-        &self,
-        history: &'history [Value],
-    ) -> Result<(Cow<'history, [Value]>, usize)> {
+    /// Detect externally modified previously-read tracked source files without mutating
+    /// any historical message (preserving 100% Append-Only Prompt Cache prefix).
+    /// Returns the list of newly changed read paths (deduplicated per project revision).
+    async fn detect_external_read_changes(&self, history: &[Value]) -> Result<Vec<String>> {
         self.ensure_active()?;
         let project_result = |message: &Value| {
             message["role"] == "tool" && message["snapshotScope"]["localProject"].is_string()
         };
         if !self.project_files || !history.iter().any(project_result) {
-            return Ok((Cow::Borrowed(history), 0));
+            return Ok(Vec::new());
         }
         let worker = self.project.as_ref().context("未授权项目上下文")?;
-        let paths: std::collections::HashMap<_, _> = history
+        let call_paths: std::collections::HashMap<&str, &str> = history
             .iter()
             .filter_map(|message| message["toolCalls"].as_array())
             .flatten()
             .filter(|call| call["name"] == "read_file")
             .filter_map(|call| Some((call["id"].as_str()?, call["arguments"]["path"].as_str()?)))
             .collect();
-        let (_, revision) = worker
-            .submit(None, paths.values().map(|path| path.to_string()).collect())
-            .await?;
-        let self_edit_clean = self
-            .turn_project_revisions
-            .lock()
-            .ok()
-            .is_some_and(|guard| {
-                guard.expected_live.as_deref() == Some(revision.project.as_str())
-                    && history.iter().filter(|m| project_result(m)).all(|m| {
-                        m["projectRevision"] == revision.project
-                            || m["projectRevision"]
-                                .as_str()
-                                .is_some_and(|rev| guard.accepted_prior.contains(rev))
-                    })
-            });
-        if self_edit_clean {
-            return Ok((Cow::Borrowed(history), 0));
+        // Track the MOST RECENT `fileRevision` observed for each `read_file` path in history.
+        let mut latest_read_revs: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+        for message in history {
+            if message["role"] == "tool"
+                && message["toolName"] == "read_file"
+                && !message["fileRevision"].is_null()
+                && let Some(path) = message["toolCallId"]
+                    .as_str()
+                    .and_then(|id| call_paths.get(id))
+            {
+                latest_read_revs.insert((*path).to_owned(), message["fileRevision"].clone());
+            }
         }
-        let stale = |message: &Value| {
-            project_result(message) && message["projectRevision"] != revision.project
-        };
-        let Some(first) = history.iter().position(stale) else {
-            return Ok((Cow::Borrowed(history), 0));
-        };
-        let mut view = history.to_vec();
-        let mut count = 0;
-        let mut invalidate_answer = false;
-        for message in &mut view[first..] {
-            if message["role"] == "user" {
-                invalidate_answer = false;
-            } else if stale(message) {
-                message["projectRevision"] = json!(revision.project);
-                if message["toolName"] == "read_file"
-                    && let Some(path) = message["toolCallId"].as_str().and_then(|id| paths.get(id))
-                    && let Some(key) = revision.files.get(*path)
-                    && message["fileRevision"] == json!(key)
+        let (_, revision) = worker
+            .submit(None, latest_read_revs.keys().cloned().collect())
+            .await?;
+
+        let mut changed_paths = Vec::new();
+        if let Ok(mut guard) = self.turn_project_revisions.lock() {
+            for message in history {
+                if project_result(message)
+                    && let Some(rev) = message["projectRevision"].as_str()
+                {
+                    guard.accepted_prior.insert(rev.to_owned());
+                }
+            }
+            guard.accepted_prior.insert(revision.project.clone());
+            guard.last_observed = Some(revision.project.clone());
+
+            // Same project revision already notified -> never spam duplicate notices.
+            if guard.last_notified_revision.as_deref() == Some(revision.project.as_str()) {
+                return Ok(Vec::new());
+            }
+
+            for (path, last_seen_rev) in &latest_read_revs {
+                let live_key = revision.files.get(path).copied();
+                // Skip files matching our own self-edits from this turn.
+                if guard
+                    .self_edited_files
+                    .get(path)
+                    .is_some_and(|self_key| *self_key == live_key)
                 {
                     continue;
                 }
-                invalidate_answer = true;
-                count += 1;
-                message["content"] = json!(json!({"stale":true,"notice":"Workspace changed. This result was withheld. Search again or re-read the current file before relying on it."}).to_string());
-            } else if invalidate_answer
-                && message["role"] == "assistant"
-                && message["content"] != ""
-            {
-                let review = message["localReview"].as_str().unwrap_or_default();
-                message["content"] = json!(format!(
-                    "[Earlier answer omitted after a workspace change. Verify current source.] {review}"
-                ));
+                let matches_live = live_key.is_some_and(|key| json!(key) == *last_seen_rev);
+                if !matches_live {
+                    changed_paths.push(path.clone());
+                }
+            }
+            if !changed_paths.is_empty() {
+                guard.last_notified_revision = Some(revision.project);
             }
         }
-        Ok((Cow::Owned(view), count))
+        Ok(changed_paths)
+    }
+
+    fn build_workspace_change_notice(changed_paths: &[String]) -> Value {
+        let preview = if changed_paths.len() <= 8 {
+            changed_paths.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                changed_paths[..8].join(", "),
+                changed_paths.len() - 8
+            )
+        };
+        json!({
+            "role": "user",
+            "content": format!(
+                "[Workspace Notice] External change detected in previously read file(s): {preview}. Historical context is preserved for cache stability; re-read affected file(s) before relying on old anchors or calling propose_edits."
+            ),
+            "workspaceNotice": true
+        })
+    }
+
+    /// Append a compact tail notice directly to `messages` when previously-read tracked source
+    /// files changed externally. Never mutates prior messages, keeping the prompt prefix
+    /// 100% byte-for-byte Append-Only across subsequent steps.
+    pub(crate) async fn append_workspace_change_notice(
+        &self,
+        messages: &mut Vec<Value>,
+    ) -> Result<usize> {
+        let changed = self.detect_external_read_changes(messages).await?;
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        let count = changed.len();
+        messages.push(Self::build_workspace_change_notice(&changed));
+        if let Ok(mut guard) = self.turn_project_revisions.lock() {
+            guard.pending_stale_count = guard.pending_stale_count.saturating_add(count);
+        }
+        Ok(count)
+    }
+
+    pub(crate) async fn current_view<'history>(
+        &self,
+        history: &'history [Value],
+    ) -> Result<(Cow<'history, [Value]>, usize)> {
+        self.ensure_active()?;
+        let pending = self
+            .turn_project_revisions
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut guard.pending_stale_count))
+            .unwrap_or(0);
+        let changed = self.detect_external_read_changes(history).await?;
+        if changed.is_empty() {
+            return Ok((Cow::Borrowed(history), pending));
+        }
+        // Append-Only: never mutate historical tool results or assistant answers in place.
+        let mut view = history.to_vec();
+        view.push(Self::build_workspace_change_notice(&changed));
+        Ok((Cow::Owned(view), pending.saturating_add(changed.len())))
     }
 
     pub(crate) async fn check_egress(&self, messages: &[Value]) -> Result<()> {
@@ -115,24 +175,25 @@ impl Policy {
         if project_results.peek().is_some() {
             let worker = self.project.as_ref().context("未授权项目上下文")?;
             let (_, revision) = worker.submit(None, Vec::new()).await?;
-            let (expected_live_matches, accepted_prior) = self
+            let (observed_live, accepted_prior) = self
                 .turn_project_revisions
                 .lock()
                 .ok()
                 .map(|guard| {
-                    (
-                        guard.expected_live.as_deref() == Some(revision.project.as_str()),
-                        guard.accepted_prior.clone(),
-                    )
+                    let live_seen = guard.expected_live.as_deref()
+                        == Some(revision.project.as_str())
+                        || guard.last_observed.as_deref() == Some(revision.project.as_str());
+                    (live_seen, guard.accepted_prior.clone())
                 })
                 .unwrap_or_default();
             ensure!(
                 project_results.all(|message| {
                     message["projectRevision"] == revision.project
-                        || (expected_live_matches
-                            && message["projectRevision"]
-                                .as_str()
-                                .is_some_and(|rev| accepted_prior.contains(rev)))
+                        || (observed_live
+                            && (message["projectRevision"].is_null()
+                                || message["projectRevision"]
+                                    .as_str()
+                                    .is_some_and(|rev| accepted_prior.contains(rev))))
                 }),
                 "项目索引范围或内容已变化，或旧会话缺少版本，请新建会话"
             );
