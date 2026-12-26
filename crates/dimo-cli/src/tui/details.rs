@@ -1212,13 +1212,14 @@ mod tests {
         changed.insert(2);
         details.items.insert(
             0,
-            Detail::file(
-                "demo.rs".into(),
-                "fn alpha() {}\nfn target_new() {}\nfn beta() {}\nfn target_two() {}\n".into(),
-                "fn alpha() {}\nfn target_old() {}\nfn beta() {}\nfn target_two() {}\n".into(),
-                Some(2),
-                changed,
-            ),
+            Detail {
+                title: "demo.rs".into(),
+                text: "fn alpha() {}\nfn target_new() {}\nfn beta() {}\nfn target_two() {}\n".into(),
+                before: Some("fn alpha() {}\nfn target_old() {}\nfn beta() {}\nfn target_two() {}\n".into()),
+                patch: None,
+                focus_line: Some(2),
+                changed_lines: changed,
+            },
         );
         assert!(details.open_latest());
 
