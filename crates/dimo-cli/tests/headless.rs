@@ -449,7 +449,6 @@ fn done() -> Value {
     completed(json!({"type":"message","content":[{"type":"output_text","text":"ok"}]}))
 }
 
-#[cfg(unix)]
 fn request_body(raw: &str) -> Value {
     serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
