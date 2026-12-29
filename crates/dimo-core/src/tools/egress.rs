@@ -217,7 +217,7 @@ impl Policy {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[tokio::test(flavor = "current_thread")]
 async fn recheck_workspace_references_before_sending() -> Result<()> {
     let workspace = tempfile::tempdir()?;

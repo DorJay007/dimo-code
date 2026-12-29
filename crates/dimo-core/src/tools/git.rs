@@ -6,7 +6,7 @@ use std::{
     io::Read,
     path::{Component, Path},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -191,20 +191,15 @@ pub fn is_sensitive_path(path: &str) -> bool {
 
 fn run_git(root: &Path, args: &[&str]) -> Result<(i32, String, String)> {
     let mut cmd = Command::new("git");
-    crate::process_group::configure_process_group(&mut cmd);
-    let mut child = cmd
-        .args(args)
+    cmd.args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("无法启动 git 命令")?;
-    let pgid = child.id();
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+        .stderr(Stdio::piped());
+    let mut child = crate::process_group::ProcessGroup::spawn(cmd).context("无法启动 git 命令")?;
+    let stdout_pipe = child.take_stdout();
+    let stderr_pipe = child.take_stderr();
     let out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe {
@@ -220,33 +215,8 @@ fn run_git(root: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         buf
     });
 
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                crate::process_group::reap_lingering_process_group(
-                    pgid,
-                    Duration::from_millis(50),
-                );
-                break status;
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = crate::process_group::terminate_child_process_group(
-                    &mut child,
-                    crate::process_group::DEFAULT_GRACE_PERIOD,
-                );
-                bail!("git 命令执行超时");
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(err) => {
-                let _ = crate::process_group::terminate_child_process_group(
-                    &mut child,
-                    crate::process_group::DEFAULT_GRACE_PERIOD,
-                );
-                return Err(err.into());
-            }
-        }
-    };
+    let (status, timed_out) = child.wait_until(GIT_TIMEOUT, || false)?;
+    ensure!(!timed_out, "git 命令执行超时");
     let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
     Ok((status.code().unwrap_or(-1), stdout, stderr))

@@ -98,6 +98,8 @@ impl FileRequest {
             );
         }
         if let Self::ReadFile { path, .. } | Self::FileOutline { path } = &request {
+            #[cfg(windows)]
+            ensure!(crate::windows_fs::valid_relative(path), "需要项目相对路径");
             ensure!(
                 path.split('/').all(|part| !matches!(part, "" | "." | ".."))
                     && !path.chars().any(char::is_control),
@@ -263,6 +265,105 @@ fn heading_offsets_and_version_scoped_reads() -> Result<()> {
     std::fs::write(path, "new")?;
     engine.refresh(&stop)?;
     assert!(!engine.cached_request(call, 1024)?.1);
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_index_paths_exclusions_and_cache() -> Result<()> {
+    use std::fs;
+
+    let workspace = tempfile::tempdir()?;
+    let storage = tempfile::tempdir()?;
+    let root = workspace.path();
+    let home = storage.path().join("new-home");
+    fs::create_dir(root.join("源码"))?;
+    fs::create_dir(root.join("TARGET"))?;
+    fs::write(root.join(".dimoignore"), "源码/skip.rs\n")?;
+    fs::write(root.join(".gitignore"), "generated.rs\n")?;
+    fs::write(root.join("源码/.ignore"), "private.rs\n")?;
+    for file in [
+        "源码/SKIP.rs",
+        "源码/generated.rs",
+        "源码/private.rs",
+        "TARGET/build.rs",
+        "源码/secret.rs",
+        "源码/.hidden.rs",
+    ] {
+        fs::write(root.join(file), "fn excluded() {}")?;
+    }
+    let source = "pub fn stripe_marker() {}\r\n";
+    fs::write(root.join("源码/lib.rs"), source)?;
+    let stop = AtomicBool::new(false);
+    let mut engine = Engine::open(root, &home, false, &stop, true)?;
+    let listed = engine.request("list_files", json!({}), 4096)?;
+    assert_eq!(listed["files"], json!(["源码/lib.rs"]));
+    let call = Call::parse("one", "read_file", r#"{"path":"源码\\lib.rs"}"#)?;
+    assert_eq!(engine.cached_request(call, 4096)?.0["text"], source);
+    let search = engine.request(
+        "codebase_search",
+        json!({"query":"stripe_marker", "path_prefix":".\\源码\\"}),
+        4096,
+    )?;
+    assert_eq!(search["results"][0]["path"], "源码/lib.rs");
+    let graph = rank::graph(&engine.ws, r"源码\lib.rs");
+    assert_eq!(graph["relations"][0]["path"], "源码/lib.rs");
+    drop(engine);
+
+    let mut warm = Engine::open(root, &home, false, &stop, true)?;
+    assert_eq!(warm.ws.parsed, 0);
+    assert_eq!(warm.ws.texts["源码/lib.rs"], source);
+    fs::write(root.join(".dimoignore"), "源码/\n")?;
+    warm.refresh(&stop)?;
+    assert!(warm.ws.texts.is_empty());
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_index_invalidates_replacements_writes_and_hard_links() -> Result<()> {
+    use std::fs;
+
+    let workspace = tempfile::tempdir()?;
+    let storage = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    fs::create_dir(root.join("src"))?;
+    let file = root.join("src/note.txt");
+    fs::write(&file, "first")?;
+    let modified = file.metadata()?.modified()?;
+    let stop = AtomicBool::new(false);
+    let mut engine = Engine::open(&root, storage.path(), false, &stop, true)?;
+    let call = Call::parse("one", "read_file", r#"{"path":"src/note.txt"}"#)?;
+    assert_eq!(engine.cached_request(call.clone(), 1024)?.0["text"], "first");
+
+    let replacement = root.join("replacement");
+    fs::write(&replacement, "other")?;
+    fs::File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(modified)?;
+    fs::rename(replacement, &file)?;
+    engine.refresh(&stop)?;
+    assert_eq!(engine.cached_request(call.clone(), 1024)?.0["text"], "other");
+
+    fs::write(&file, "third")?;
+    fs::File::options()
+        .write(true)
+        .open(&file)?
+        .set_modified(modified)?;
+    let mut dirty = Dirty::default();
+    dirty.paths.insert(file.clone());
+    dirty.flush(&mut engine, &stop, true)?;
+    assert_eq!(engine.cached_request(call.clone(), 1024)?.0["text"], "third");
+    engine.ws.save()?;
+    drop(engine);
+
+    let mut warm = Engine::open(&root, storage.path(), false, &stop, true)?;
+    assert_eq!(warm.ws.parsed, 0);
+    assert_eq!(warm.ws.texts["src/note.txt"], "third");
+    fs::hard_link(&file, storage.path().join("alias"))?;
+    warm.refresh(&stop)?;
+    assert!(warm.cached_request(call, 1024)?.0["error"].is_string());
     Ok(())
 }
 
@@ -540,9 +641,12 @@ impl Engine {
                     .all(|q| !q.trim().is_empty() && q.len() <= 4096),
             "索引查询无效"
         );
+        let path = args.path.unwrap_or_default();
+        #[cfg(windows)]
+        let path = super::retrieval::slash_path(path);
         Ok(SearchRequest {
             queries,
-            path: args.path.unwrap_or_default(),
+            path,
             limit,
             bytes,
         })
@@ -609,6 +713,8 @@ struct Dirty {
 impl Dirty {
     fn flush(&mut self, engine: &mut Engine, stop: &AtomicBool, verify: bool) -> Result<()> {
         let changes = std::mem::take(self);
+        #[cfg(windows)]
+        engine.ws.invalidate(changes.full, &changes.paths);
         if changes.full {
             engine.status = Value::Null;
             engine.refresh(stop)
@@ -757,15 +863,13 @@ impl Worker {
                                     .is_some_and(|(current, last)| Arc::ptr_eq(current, last));
                                 let refresh = if !job.modified.is_empty() {
                                     last_batch = None;
-                                    let _ = std::mem::take(
+                                    let mut pending = std::mem::take(
                                         &mut *dirty.lock().unwrap_or_else(|e| e.into_inner()),
                                     );
-                                    let abs_paths: Vec<std::path::PathBuf> = job
-                                        .modified
-                                        .iter()
-                                        .map(|rel| engine.ws.root.join(rel))
-                                        .collect();
-                                    pool.install(|| engine.refresh_paths(&stop, Some(&abs_paths)))
+                                    pending.paths.extend(
+                                        job.modified.iter().map(|rel| engine.ws.root.join(rel)),
+                                    );
+                                    pool.install(|| pending.flush(&mut engine, &stop, false))
                                 } else if shared {
                                     Ok(())
                                 } else {
@@ -1169,6 +1273,11 @@ fn evaluate(e: &Engine, file: &str) -> Result<Value> {
         "请将评测集移出索引范围"
     );
     let cases: Vec<(String, String)> = serde_json::from_slice(&std::fs::read(f)?)?;
+    #[cfg(windows)]
+    let cases: Vec<_> = cases
+        .into_iter()
+        .map(|(query, path)| (query, super::retrieval::slash_path(path)))
+        .collect();
     ensure!(!cases.is_empty(), "评测集为空");
     let n = cases.len() as f64;
     let mut report = json!({});

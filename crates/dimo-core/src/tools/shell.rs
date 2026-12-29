@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use super::{Call, Mode, Policy};
 use crate::runtime::{ExtendedDiagnostic, ExtendedObserver};
 use anyhow::{Context, Result, ensure};
@@ -8,7 +10,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -21,6 +23,41 @@ pub enum Risk {
     Destructive,
 }
 
+#[cfg(windows)]
+pub fn risk(command: &str) -> Risk {
+    use Risk::*;
+
+    // cmd.exe expands variables, handles escapes and splits pipelines before
+    // dispatching builtins. Never automatically approve those, or an executable
+    // found via the workspace or PATH, even if its name resembles a Unix tool.
+    if command.contains(['&', '|', '<', '>', '^', '%', '!', '(', ')', '\r', '\n']) {
+        return Destructive;
+    }
+    let lower = command.trim_matches(' ').to_ascii_lowercase();
+    let first = lower.split_ascii_whitespace().next().unwrap_or_default();
+    if lower.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._/-".contains(&b))
+        && (first == "echo" || matches!(lower.as_str(), "dir" | "dir /b" | "cd" | "ver"))
+    {
+        return ReadOnly;
+    }
+    if lower.split([' ', '\t', '\\', '/', ':', ';', ',', '=', '"', '@']).any(|word| {
+        matches!(
+            word.trim_end_matches(".exe"),
+            "del" | "erase" | "rd" | "rmdir" | "rm" | "remove-item" | "format"
+                | "diskpart" | "shutdown" | "taskkill" | "reg" | "robocopy" | "takeown"
+                | "icacls" | "reset" | "clean" | "--force" | "-rf" | "dd" | "truncate"
+                | "mkfs" | "sudo" | "cmd" | "powershell" | "pwsh" | "call" | "start"
+        )
+    }) {
+        return Destructive;
+    }
+    match first {
+        "mkdir" | "md" | "copy" | "move" | "ren" | "rename" => WorkspaceWrite,
+        _ => NetworkOrExternal,
+    }
+}
+
+#[cfg(not(windows))]
 pub fn risk(command: &str) -> Risk {
     use Risk::*;
     let words: Vec<_> = command.split_whitespace().collect();
@@ -264,11 +301,15 @@ pub fn compress(command: &str, raw: &str) -> String {
 
 pub(super) fn schemas() -> [Value; 4] {
     let handle = json!({"type":"string"});
+    #[cfg(windows)]
+    let command = json!({"type":"string","description":"Windows cmd.exe /D /S /C command, not POSIX shell or PowerShell syntax."});
+    #[cfg(not(windows))]
+    let command = json!({"type":"string"});
     let schema = |name: &str, props: Value, required: Value| json!({"name":name,"description":"Call alone. Timeout in ms (1–600000); output lines start at 1. Use handle returned by run_shell.","parameters":{"type":"object","additionalProperties":false,"properties":props,"required":required}});
     [
         schema(
             "run_shell",
-            json!({"command":{"type":"string"},"background":{"type":"boolean"},"timeout_ms":{"type":"integer"}}),
+            json!({"command":command,"background":{"type":"boolean"},"timeout_ms":{"type":"integer"}}),
             json!(["command"]),
         ),
         schema("shell_status", json!({"handle":handle}), json!(["handle"])),
@@ -317,6 +358,7 @@ pub(super) fn validate(call: &Call) -> Result<()> {
 #[derive(Default)]
 struct Job {
     stop: AtomicBool,
+    #[cfg(unix)]
     pgid: AtomicU32,
     done: (Mutex<bool>, Condvar),
     result: Mutex<Option<String>>,
@@ -357,13 +399,11 @@ impl Job {
                 break;
             }
         }
+        #[cfg(unix)]
         if !*finished {
-            #[cfg(unix)]
-            {
-                let pgid = self.pgid.load(Ordering::Acquire);
-                if pgid != 0 {
-                    crate::process_group::send_sigkill_process_group(pgid);
-                }
+            let pgid = self.pgid.load(Ordering::Acquire);
+            if pgid != 0 {
+                crate::process_group::send_sigkill_process_group(pgid);
             }
         }
     }
@@ -390,8 +430,8 @@ impl Policy {
     pub fn enable_shell(&mut self) -> Result<()> {
         self.ensure_active()?;
         ensure!(
-            cfg!(unix) && matches!(self.mode, Mode::Agent) && self.approval.is_some(),
-            "Shell 需要 Unix、Agent 模式和审批回调"
+            cfg!(any(unix, windows)) && matches!(self.mode, Mode::Agent) && self.approval.is_some(),
+            "Shell 需要 Unix 或 Windows、Agent 模式和审批回调"
         );
         let root = self.root.canonicalize()?;
         ensure!(root.parent().is_some() && root.is_dir(), "invalid root");
@@ -408,7 +448,25 @@ impl Policy {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, windows))]
+#[test]
+fn windows_auto_approval_only_permits_simple_builtins() {
+    for command in ["ECHO hello", "DIR /B", "cd", "ver"] {
+        assert_eq!(risk(command), Risk::ReadOnly, "{command}");
+    }
+    for command in [
+        "Del/q file", "ERASE file", "rd /s tree", "Format D:", "powershell -Command Get-Date",
+        r#""C:\Windows\System32\cmd.exe" /c del file"#, "echo %PATH%", "echo hello&rd tree",
+        "echo ^& del file", "dir|more", "echo hello > changed", "echo hi\r\nwhoami",
+    ] {
+        assert_eq!(risk(command), Risk::Destructive, "{command}");
+    }
+    for command in ["dir.exe", "git status", "ls", "type file", "echo.exe hello"] {
+        assert_ne!(risk(command), Risk::ReadOnly, "{command}");
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
 #[tokio::test]
 async fn shell_lifecycle() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -421,11 +479,15 @@ async fn shell_lifecycle() -> Result<()> {
     policy.enable_shell()?;
     let session = policy.shell.as_ref().unwrap();
     let run = |args: Value| Call::parse("id", "run_shell", &args.to_string()).unwrap();
-    let output = session
-        .dispatch(&run(
-            json!({"command":"echo hello; echo error >&2; exit 7"}),
-        ))
-        .await?;
+    #[cfg(unix)]
+    let (print, slow, background) = ("echo hello; echo error >&2; exit 7", "sleep 2", "sleep 5 & wait");
+    #[cfg(windows)]
+    let (print, slow, background) = (
+        "echo hello&1>&2 echo error&exit /b 7",
+        "ping.exe -n 5 127.0.0.1",
+        "ping.exe -n 10 127.0.0.1",
+    );
+    let output = session.dispatch(&run(json!({"command":print}))).await?;
     assert!(
         output.contains("Some(7)") && output.contains("hello\nerror"),
         "{output}"
@@ -440,14 +502,14 @@ async fn shell_lifecycle() -> Result<()> {
         "output_slice",
         &json!({"handle":handle,"start_line":2,"line_count":1}).to_string(),
     )?;
-    assert_eq!(session.dispatch(&slice).await?, "error\n");
+    assert_eq!(session.dispatch(&slice).await?, if cfg!(windows) { "error\r\n" } else { "error\n" });
     let output = session
-        .dispatch(&run(json!({"command":"sleep 2","timeout_ms":80})))
+        .dispatch(&run(json!({"command":slow,"timeout_ms":80})))
         .await?;
     assert!(output.contains("timed_out=true"), "{output}");
     let running: Value = serde_json::from_str(
         &session
-            .dispatch(&run(json!({"command":"sleep 5 & wait","background":true})))
+            .dispatch(&run(json!({"command":background,"background":true})))
             .await?,
     )?;
     let args = json!({"handle":running["handle"]}).to_string();
@@ -485,6 +547,101 @@ async fn shell_lifecycle() -> Result<()> {
         ),
         "error: failure\n --> file.rs:4:5\n[1 lines omitted]"
     );
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_shell_reaps_descendants_on_cancellation_shutdown_and_leader_exit() -> Result<()> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+    for case in ["cancel", "kill", "revoke", "drop", "exit"] {
+        let root = tempfile::Builder::new().prefix("shell tree ").tempdir()?;
+        let mut policy = Policy::capture(Mode::Agent, root.path(), &[])?;
+        policy.require_approval(|_, answer| {
+            let _ = answer.send(true);
+            Ok(())
+        });
+        policy.enable_shell()?;
+        // The nested cmd holds this file open until its long-running command
+        // exits. An exclusive open is a direct check, independent of PID reuse.
+        std::fs::write(
+            root.path().join("lock file.cmd"),
+            "@echo off\r\n(\r\necho ready\r\necho ready>started\r\nping.exe -n 60 127.0.0.1\r\n)>locked\r\n",
+        )?;
+        let locked = root.path().join("locked");
+        let exclusive = || OpenOptions::new().read(true).share_mode(0).open(&locked);
+        let mut command = r#""%ComSpec%" /D /S /C "".\lock file.cmd"""#;
+        if case == "exit" {
+            std::fs::write(
+                root.path().join("launcher.cmd"),
+                "@echo off\r\nstart \"\" /B \"%ComSpec%\" /D /S /C \"\".\\lock file.cmd\"\"\r\n:wait\r\nif not exist started goto wait\r\nexit /b 17\r\n",
+            )?;
+            command = r".\launcher.cmd";
+        }
+        let call = Call::parse(
+            "id",
+            "run_shell",
+            &json!({
+                "command": command,
+                "timeout_ms": 5000,
+                "background": matches!(case, "kill" | "revoke" | "drop"),
+            }).to_string(),
+        )?;
+        let session = policy.shell.as_ref().unwrap();
+        let started = root.path().join("started");
+        let ready = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(exclusive().unwrap_err().raw_os_error(), Some(32));
+        };
+        match case {
+            "exit" => {
+                let result = session.dispatch(&call).await?;
+                assert!(result.contains("exit_code=Some(17)"), "{result}");
+            }
+            "cancel" => {
+                tokio::select! {
+                    result = session.dispatch(&call) => panic!("unexpected exit: {result:?}"),
+                    _ = ready => {}
+                }
+            }
+            _ => {
+                let running: Value = serde_json::from_str(&session.dispatch(&call).await?)?;
+                tokio::time::timeout(Duration::from_secs(4), ready).await?;
+                match case {
+                    "kill" => {
+                        let args = json!({"handle":running["handle"]}).to_string();
+                        session.dispatch(&Call::parse("kill", "shell_kill", &args)?).await?;
+                        let status = Call::parse("status", "shell_status", &args)?;
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while session.dispatch(&status).await?.contains("\"running\":true") {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        }).await??;
+                    }
+                    "revoke" => policy.revoke(),
+                    _ => drop(policy),
+                }
+            }
+        }
+        // The job's active count reaches zero before NTFS completes handle
+        // teardown. Wait only for that sharing violation, not other errors.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match exclusive() {
+                    Err(e) if e.raw_os_error() == Some(32) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("descendant survived {case}"))??;
+    }
     Ok(())
 }
 
@@ -866,6 +1023,35 @@ pub(crate) fn slice(file: File, start: u64, count: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_command(
+    root: &std::path::Path,
+    command: &str,
+) -> Result<std::process::Command> {
+    use std::{os::windows::process::CommandExt, path::Path, process::Command};
+
+    // cmd.exe falls back to the Windows directory for a UNC cwd. Never execute
+    // against a different directory than the one the user authorized.
+    let raw = root.to_str().context("non UTF8 root")?;
+    let cwd = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    ensure!(
+        !cwd.starts_with(r"\\") && Path::new(cwd).is_absolute() && Path::new(cwd).canonicalize()? == root,
+        "cmd.exe 需要本地磁盘工作目录"
+    );
+    let system = std::env::var_os("SystemRoot").context("missing SystemRoot")?;
+    let exe = Path::new(&system).join(r"System32\cmd.exe");
+    ensure!(exe.is_absolute(), "invalid SystemRoot");
+    let mut process = Command::new(exe);
+    process
+        .current_dir(cwd)
+        .args(["/D", "/S", "/C"])
+        // /D disables AutoRun. /S removes just the outer quotes; CRT argument
+        // escaping would change the approved script's embedded quotes. chcp
+        // affects only the job's private console (CREATE_NO_WINDOW).
+        .raw_arg(format!(r#"""%SystemRoot%\System32\chcp.com" 65001 >nul & {command}""#));
+    Ok(process)
+}
+
 fn execute(
     root: &std::path::Path,
     path: &std::path::Path,
@@ -875,51 +1061,52 @@ fn execute(
     job: &Job,
     observer: Option<ExtendedObserver>,
 ) -> Result<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let cmd = call.arguments["command"]
         .as_str()
         .context("expected command")?;
     let timeout = Duration::from_millis(call.arguments["timeout_ms"].as_u64().unwrap_or(30000));
-    let mut process = Command::new("/bin/sh");
-    crate::process_group::configure_process_group(&mut process);
-    process
-        .current_dir(root)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("LANG", "en_US.UTF-8")
-        .stdin(Stdio::piped())
-        .stdout(output.try_clone()?)
-        .stderr(output);
-    process.args(["-c",r#"exec 3<&0; (read -r ignored <&3; kill -KILL 0) >/dev/null 2>&1 & exec 3<&-; exec "$@" </dev/null"#,"dimo"]);
-    #[cfg(target_os="macos")]
-    process.args(["/usr/bin/sandbox-exec","-D"]).arg(format!("ROOT={}",root.to_str().context("non UTF8 root")?)).args(["-p",r#"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "ROOT")) (literal "/dev/null"))"#]);
-    ensure!(!job.stop.load(Ordering::Acquire), "cancelled");
-    let mut child = process.args(["/bin/sh", "-c", cmd]).spawn()?;
-    let pgid = child.id();
-    job.pgid.store(pgid, Ordering::Release);
-    let started = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            drop(child.stdin.take());
-            crate::process_group::reap_lingering_process_group(pgid, Duration::from_millis(50));
-            break status;
+    #[cfg(windows)]
+    let mut process = {
+        let mut process = windows_command(root, cmd)?;
+        let exe = process.get_program().to_owned();
+        process
+            .env_clear()
+            .env("ComSpec", exe)
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
+            .stdin(Stdio::null());
+        for key in ["SystemRoot", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                process.env(key, value);
+            }
         }
-        timed_out = started.elapsed() >= timeout;
-        if timed_out || job.stop.load(Ordering::Acquire) {
-            let terminated = crate::process_group::terminate_child_process_group(
-                &mut child,
-                crate::process_group::DEFAULT_GRACE_PERIOD,
-            );
-            drop(child.stdin.take());
-            break match terminated {
-                Some(status) => status,
-                None => child.wait()?,
-            };
-        }
-        std::thread::sleep(Duration::from_millis(8));
+        process
     };
-    drop(child.stdin.take());
+    #[cfg(not(windows))]
+    let mut process = {
+        let mut process = std::process::Command::new("/bin/sh");
+        process
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .args(["-c", r#"exec 3<&0; (read -r ignored <&3; kill -KILL 0) >/dev/null 2>&1 & exec 3<&-; exec "$@" </dev/null"#, "dimo"]);
+        #[cfg(target_os = "macos")]
+        process.args(["/usr/bin/sandbox-exec", "-D"]).arg(format!("ROOT={}", root.to_str().context("non UTF8 root")?)).args(["-p", r#"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "ROOT")) (literal "/dev/null"))"#]);
+        process.args(["/bin/sh", "-c", cmd]);
+        process
+    };
+    process.stdout(output.try_clone()?).stderr(output);
+    ensure!(!job.stop.load(Ordering::Acquire), "cancelled");
+    let mut child = crate::process_group::ProcessGroup::spawn(process)?;
+    #[cfg(unix)]
+    job.pgid.store(child.id(), Ordering::Release);
+    let outcome = child.wait_until(timeout, || job.stop.load(Ordering::Acquire));
+    #[cfg(unix)]
+    job.pgid.store(0, Ordering::Release);
+    let (status, timed_out) = outcome?;
+    drop(child);
     let mut file = File::open(path)?;
     let raw_bytes = file.metadata()?.len();
     let mut bytes = Vec::new();

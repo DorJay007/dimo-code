@@ -1,16 +1,17 @@
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
+mod support;
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
-    process::{Command, Output},
+    process::Output,
 };
 
 fn txn(base: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    support::cli()
         .env("DIMO_CODE_HOME", base.join("home"))
         .current_dir(base.join("workspace"))
         .arg("txn")
@@ -94,6 +95,7 @@ fn approval_binds_content_and_undo_redo_survive_restart() {
     let first = root.join("src/a");
     let second = root.join("b");
     fs::write(&first, "old\r\n").unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&first, fs::Permissions::from_mode(0o750)).unwrap();
     fs::write(&second, "one one").unwrap();
     fs::write(
@@ -138,6 +140,7 @@ fn approval_binds_content_and_undo_redo_survive_restart() {
         let result = success(base, &[operation, id, "--approve", token]);
         assert_eq!(result["state"], state);
         assert_eq!(fs::read_to_string(&first).unwrap(), text);
+        #[cfg(unix)]
         assert_eq!(
             first.metadata().unwrap().permissions().mode() & 0o777,
             0o750
@@ -157,15 +160,24 @@ fn rejects_ambiguous_edits_aliases_and_unsafe_paths() {
     fs::write(root.join("binary"), b"old\0").unwrap();
     fs::write(root.join("ambiguous"), "old old").unwrap();
     fs::write(root.join(".hidden"), "old").unwrap();
-    symlink(base, root.join("redirect")).unwrap();
-    symlink("ok", root.join("link")).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(base, root.join("redirect")).unwrap();
+        symlink("ok", root.join("link")).unwrap();
+    }
     fs::hard_link(base.join("outside"), root.join("hard")).unwrap();
     let edit = |path: &str| json!({"path":path,"old_str":"old","new_str":"new"});
     for path in [
         "../outside",
+        #[cfg(unix)]
         "redirect/outside",
         "hard",
+        #[cfg(unix)]
         "link",
+        #[cfg(windows)]
+        "OK",
+        #[cfg(windows)]
+        "ok::$DATA",
         "binary",
         ".hidden",
         "ambiguous",

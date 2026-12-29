@@ -221,7 +221,7 @@ dimo-code -C /path/to/repo --provider deepseek -m deepseek-chat --thinking high
 # 4. 指定交互模式（ask | plan | agent）
 dimo-code --agent-mode plan --allow-project-context
 
-# 5. 仅精确授权指定文件的只读与提议修改，并开启每轮工具前手动确认（macOS / Linux）
+# 5. 仅授权指定文件的读取与提议修改，每轮工具调用前手动确认
 dimo-code --allow-read src/lib.rs --allow-edit src/lib.rs --confirm-tools
 
 # 6. 加载项目规则、技能目录与长期记忆（需配合 --allow-read）
@@ -304,7 +304,7 @@ dimo-code exec --continue \
 | **`index`** | `dimo-code index refresh`<br>`dimo-code index search "PrefixDiffGuard" --rank hybrid`<br>`dimo-code index graph`<br>`dimo-code index status \| rebuild \| watch \| eval` | 本地离线扫描工作区并构建/检索代码索引（不调用任何远端模型）；`--rank` 支持 `hybrid` / `bm25` / `vector` |
 | **`mcp`** | `dimo-code mcp list`<br>`dimo-code mcp check` | 列出或连通性体检纯 Rust stdio MCP 服务器（自动合并 `cli-config.json` 与 `.dimo/mcp.json` / `.dimo-code/mcp.json`） |
 | **`skills`** | `dimo-code skills list` | 列出已发现的用户级（`~/.dimo-code/skills/*/SKILL.md`）与项目级（`.dimo/skills/*/SKILL.md`、`.dimo-code/skills/*/SKILL.md`）技能目录 |
-| **`txn`** | `dimo-code txn list`<br>`dimo-code txn preview <plan.json>`<br>`dimo-code txn apply <plan.json> --approve <digest>`<br>`dimo-code txn undo <txn-id> \| redo \| recover \| prune [N]` | 离线原子文件事务管理：预览计划、按摘要批准写入、撤销、重做、崩溃恢复与历史清理（macOS / Linux） |
+| **`txn`** | `dimo-code txn list`<br>`dimo-code txn preview <plan.json>`<br>`dimo-code txn apply <plan.json> --approve <digest>`<br>`dimo-code txn undo <txn-id> \| redo \| recover \| prune [N]` | 离线文件事务管理：预览计划、按摘要批准写入、撤销、重做、崩溃恢复与历史清理 |
 | **`sessions`** | `dimo-code sessions list`<br>`dimo-code sessions show <session-id>` | 列出当前工作区最近 30 条持久化会话 ID，或打印指定会话 JSONL 记录 |
 | **`config`** | `dimo-code config path`<br>`dimo-code config show` | 打印配置文件实际路径或脱敏配置概要 |
 | **`models`** | `dimo-code models` | 列出已配置的供应商与可用模型列表 |
@@ -333,7 +333,7 @@ dimo-code exec --continue \
 | `/status` | — | 查看当前模式、权限、主辅模型、上下文预算与缓存统计 |
 | `/记忆` | `/memory` | 查看当前会话摘要检查点与项目长期记忆（仅读本地，不调用模型） |
 | `/skills` | `/技能` | 查看已发现的项目与用户级 `SKILL.md` 技能目录 |
-| `/txn <preview\|list\|undo\|redo\|recover\|prune>` | — | 离线本地文件事务预览、Diff 审批与撤销（macOS / Linux） |
+| `/txn <preview\|list\|undo\|redo\|recover\|prune>` | — | 离线本地文件事务预览、Diff 审批与撤销 |
 | `/theme [auto\|dark\|light\|ansi]` | `/主题` | 切换终端配色主题（无参数弹窗选择） |
 | `/copy` | — | 复制最近一条 AI 回复到剪贴板（等价 `Ctrl+Y`） |
 | `/mouse` | — | 切换终端鼠标捕获（关闭后可原生拖选终端文本，等价 `Alt+M`） |
@@ -430,7 +430,9 @@ dimo-code exec --continue \
 | **3 档** | `auto` | `◆ 替我批准` | 自动批准常规工作区工具、编辑与常规 Shell 命令（如测试/构建），高危 Shell 操作仍拦截提示 |
 | **4 档** | `full` | `▲ 完全访问` | 自动批准全部操作不弹窗打断（仅建议在隔离环境或受控流水线开启） |
 
-### 跨文件原子事务与可撤销落盘（macOS / Linux）
+Windows 交互终端默认不授予项目访问权。在可信项目内输入 `/项目 开启` 或使用 `--allow-project-context` 启动。只需处理单个文件时使用 `/读取 README.md` 或 `/编辑 README.md`。Windows Shell 使用 `cmd.exe`，获准执行的命令具有当前用户权限，并非工作区沙箱。
+
+### 跨文件事务与可撤销落盘
 
 - **预检与语法防线**：所有编辑提案均经路径边界与外部修改冲突预检；开启 `--strict-syntax` 时在落盘前执行 Tree-sitter 语法校验，只要任一文件存在语法错误即整组拒绝写入。
 - **原子提交与一键回滚**：写入通过原子事务落盘并持久化事务记录，随时可通过 TUI `/txn undo` 或命令行 `dimo-code txn undo <txn-id>` / `redo` / `recover` 回退或恢复。

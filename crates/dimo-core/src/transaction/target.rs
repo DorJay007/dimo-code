@@ -138,7 +138,7 @@ impl Target {
         path: &str,
         expected: Option<&Image>,
         next: Option<&str>,
-        mode: u32,
+        &mode: &u32,
         swapped: &mut bool,
     ) -> Result<()> {
         let target = Self::open(root, path)?;

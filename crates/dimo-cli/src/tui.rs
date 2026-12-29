@@ -9,7 +9,7 @@ mod markdown;
 mod picker;
 mod telemetry_adapter;
 mod theme;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod transactions;
 mod view;
 mod wrap;
@@ -57,6 +57,14 @@ const HELP: &str = "/切换  轮换模式    /mode  弹窗选模式或指定 age
 
 impl Chat<'_> {
     fn offer_workspace(&mut self) {
+        if cfg!(windows) {
+            // Windows starts without project access. Explicit scopes still use the
+            // active permission menu, including the default per-call confirmation.
+            if self.args.allow_project_context || !self.args.allow_read.is_empty() {
+                self.args.confirm_tools = true;
+            }
+            return;
+        }
         if !cfg!(unix)
             || self.args.no_index
             || self.args.allow_project_context
@@ -81,8 +89,12 @@ impl Chat<'_> {
         self.args.allow_project_context = true;
     }
 
+    fn shell_eligible(&self) -> bool {
+        cfg!(any(unix, windows)) && self.mode() == "agent" && self.args.allow_project_context
+    }
+
     fn workspace_edits(&self) -> bool {
-        cfg!(any(target_os = "macos", target_os = "linux"))
+        cfg!(any(target_os = "macos", target_os = "linux", windows))
             && self.mode() == "agent"
             && self.args.allow_project_context
             && self.args.allow_read.is_empty()
@@ -102,9 +114,9 @@ impl Chat<'_> {
         };
         self.args.agent_mode = Some(mode.into());
         let hint = match mode {
-            "agent" if self.workspace_edits() => "自动读取和检索项目，修改先展示 Diff",
+            "agent" if self.workspace_edits() => "项目读取、检索、编辑和 Shell 按当前权限执行",
             "agent" if self.editable().is_empty() => "输入 /编辑 文件路径 授权提议修改",
-            "agent" => "可提议修改已授权文件，写入前必须审批",
+            "agent" => "可提议修改已授权文件，按当前权限审批",
             "plan" => "制定计划，不提议写入",
             _ => "只读问答，不提议写入",
         };
@@ -112,13 +124,17 @@ impl Chat<'_> {
     }
 
     fn authorize(&mut self, path: &str, edit: bool) -> Result<String> {
+        #[cfg(windows)]
+        let normalized = path.contains('\\').then(|| path.replace('\\', "/"));
+        #[cfg(windows)]
+        let path = normalized.as_deref().unwrap_or(path);
         ensure!(
             !path.is_empty() && !path.chars().any(char::is_control),
             "请指定一个工作区相对路径，例如 /读取 README.md"
         );
         if edit {
             ensure!(
-                cfg!(any(target_os = "macos", target_os = "linux")),
+                cfg!(any(target_os = "macos", target_os = "linux", windows)),
                 "本平台不支持编辑提案"
             );
             ensure!(self.mode() == "agent", "请先输入 /切换 agent");
@@ -147,7 +163,7 @@ impl Chat<'_> {
             "读取"
         };
         Ok(format!(
-            "已授权{access}：{path}。工具调用需审批，路径会发给模型。/清除授权 可停用。"
+            "已授权{access}：{path}。路径会发给模型，工具按当前权限执行。/清除授权 可停用。"
         ))
     }
 }
@@ -165,27 +181,33 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-fn init_terminal() -> io::Result<DefaultTerminal> {
+fn init_terminal(mouse: bool) -> io::Result<DefaultTerminal> {
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
-    let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
-    ratatui::Terminal::new(backend)
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen)?;
+    if let Err(error) = execute!(out, EnableBracketedPaste)
+        && !(cfg!(windows) && error.kind() == io::ErrorKind::Unsupported)
+    {
+        return Err(error);
+    }
+    if mouse {
+        execute!(out, EnableMouseCapture)?;
+    }
+    ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(out))
 }
 
 fn restore_terminal_modes() {
     // Explicitly ignore all errors (EIO / EPIPE / ENXIO / EBADF) when the TTY
     // is already closed or revoked; never call `ratatui::restore()` (which uses
     // `eprintln!` and can panic on a dead stderr).
-    let _ = disable_raw_mode();
     let mut out = io::stdout();
-    let _ = execute!(
-        out,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        crossterm::cursor::Show,
-        LeaveAlternateScreen,
-    );
+    // Windows mouse capture restores the console mode saved *after* raw mode
+    // was enabled. Disable it first, even on failed startup or editor hand-off.
+    let _ = execute!(out, DisableMouseCapture);
+    let _ = execute!(out, DisableBracketedPaste);
+    let _ = execute!(out, crossterm::cursor::Show, LeaveAlternateScreen);
     let _ = out.flush();
+    let _ = disable_raw_mode();
 }
 
 fn install_terminal_panic_hook() {
@@ -235,9 +257,9 @@ impl Drop for PolicyRevokeGuard<'_> {
 
 enum Decision {
     Tool(oneshot::Sender<bool>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Transaction(Box<transactions::Pending>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     LiveProposal {
         plan: Box<transactions::Pending>,
         responder: oneshot::Sender<dimo_core::tools::ProposalDecision>,
@@ -299,7 +321,7 @@ impl Approval {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn new_transaction(details: Feed, plan: transactions::Pending) -> Self {
         let options = if plan.is_edit_apply() {
             ApprovalOption::for_edit()
@@ -334,7 +356,7 @@ struct App {
     picker: Option<Picker>,
     mention_at_pos: Option<usize>,
     cmd_selected: usize,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     proposal: Option<dimo_core::transaction::Proposal>,
     started: Option<Instant>,
     phase: String,
@@ -381,7 +403,7 @@ impl Default for App {
             picker: None,
             mention_at_pos: None,
             cmd_selected: 0,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             proposal: None,
             started: None,
             phase: String::new(),
@@ -415,9 +437,9 @@ impl Default for App {
 }
 
 enum Action {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Commit(Box<transactions::Pending>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     CommitLive(
         Box<transactions::Pending>,
         oneshot::Sender<dimo_core::tools::ProposalDecision>,
@@ -425,6 +447,7 @@ enum Action {
     None,
     Redraw,
     Submit(String),
+    Mention(String),
     ToggleMouse,
     CopyLast,
     ExternalEditor,
@@ -574,18 +597,18 @@ impl App {
                 let _ = sender.send(approved);
                 Action::Redraw
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Decision::Transaction(plan) if approved => Action::Commit(plan),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Decision::Transaction(_) => {
                 self.feed.push(self.theme.warn, "  ⊘ 已拒绝本次文件事务");
                 Action::Redraw
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Decision::LiveProposal { plan, responder } if approved => {
                 Action::CommitLive(plan, responder)
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Decision::LiveProposal { responder, .. } => {
                 self.feed.push(self.theme.warn, "  ⊘ 已拒绝本次文件事务");
                 let _ = responder.send(dimo_core::tools::ProposalDecision::Rejected {
@@ -755,6 +778,43 @@ impl App {
         }
     }
 
+    fn select_picker_item(&mut self, kind: PickerKind, value: String) -> Action {
+        self.picker = None;
+        let at = self.mention_at_pos.take();
+        Action::Submit(match kind {
+            PickerKind::Sessions => format!("/resume {value}"),
+            PickerKind::Mode => format!("/切换 {value}"),
+            PickerKind::Theme => format!("/theme {value}"),
+            PickerKind::ReadFile => format!("/读取 {value}"),
+            PickerKind::EditFile => format!("/编辑 {value}"),
+            PickerKind::FileMention => {
+                if let Some(pos) = at {
+                    self.editor.complete_at_mention(pos, &value);
+                    return Action::Mention(value);
+                }
+                return Action::Redraw;
+            }
+        })
+    }
+
+    fn authorize_mention(&mut self, chat: &mut Chat<'_>, path: &str) {
+        // Explicit snapshots would narrow an existing full-project policy and
+        // disable its edit tools. In that case use the authorized read_file tool.
+        if chat.args.allow_project_context && chat.args.allow_read.is_empty() {
+            self.notify(format!("已引用 {path} · 使用项目读取权限"));
+        } else {
+            match chat.authorize(path, false) {
+                Ok(_) => self.notify(format!("已授权读取 {path} · /清除授权 可停用")),
+                Err(error) => self.feed.notice(
+                    "仅插入路径，未授权读取",
+                    self.theme.warn,
+                    &error.to_string(),
+                    &self.theme,
+                ),
+            }
+        }
+    }
+
     fn input(&mut self, event: Event) -> Action {
         if matches!(event, Event::Resize(..)) {
             return Action::Redraw;
@@ -762,6 +822,17 @@ impl App {
         if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
             return Action::None;
         }
+        #[cfg(windows)]
+        let event = match event {
+            // Windows represents an AltGr-produced @ as Ctrl+Alt+@.
+            Event::Key(mut key) if key.code == KeyCode::Char('@')
+                && key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                key.modifiers.remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                Event::Key(key)
+            }
+            other => other,
+        };
 
         // Ctrl+C always takes top priority
         let cancel = matches!(
@@ -810,27 +881,8 @@ impl App {
                             self.mention_at_pos = None;
                             return Action::Redraw;
                         }
-                        PickerEvent::Selected(PickerKind::FileMention, value) => {
-                            self.picker = None;
-                            if let Some(at_pos) = self.mention_at_pos.take() {
-                                self.editor.complete_at_mention(at_pos, &value);
-                            } else {
-                                self.editor.insert(&format!("@{value} "));
-                            }
-                            return Action::Redraw;
-                        }
                         PickerEvent::Selected(kind, value) => {
-                            self.picker = None;
-                            self.mention_at_pos = None;
-                            let cmd = match kind {
-                                PickerKind::Sessions => format!("/resume {value}"),
-                                PickerKind::Mode => format!("/切换 {value}"),
-                                PickerKind::Theme => format!("/theme {value}"),
-                                PickerKind::ReadFile => format!("/读取 {value}"),
-                                PickerKind::EditFile => format!("/编辑 {value}"),
-                                PickerKind::FileMention => unreachable!(),
-                            };
-                            return Action::Submit(cmd);
+                            return self.select_picker_item(kind, value);
                         }
                     }
                 }
@@ -880,27 +932,8 @@ impl App {
                             self.mention_at_pos = None;
                             return Action::Redraw;
                         }
-                        PickerEvent::Selected(PickerKind::FileMention, value) => {
-                            self.picker = None;
-                            if let Some(at_pos) = self.mention_at_pos.take() {
-                                self.editor.complete_at_mention(at_pos, &value);
-                            } else {
-                                self.editor.insert(&format!("@{value} "));
-                            }
-                            return Action::Redraw;
-                        }
                         PickerEvent::Selected(kind, value) => {
-                            self.picker = None;
-                            self.mention_at_pos = None;
-                            let cmd = match kind {
-                                PickerKind::Sessions => format!("/resume {value}"),
-                                PickerKind::Mode => format!("/切换 {value}"),
-                                PickerKind::Theme => format!("/theme {value}"),
-                                PickerKind::ReadFile => format!("/读取 {value}"),
-                                PickerKind::EditFile => format!("/编辑 {value}"),
-                                PickerKind::FileMention => unreachable!(),
-                            };
-                            return Action::Submit(cmd);
+                            return self.select_picker_item(kind, value);
                         }
                     }
                 }
@@ -999,6 +1032,9 @@ impl App {
 
         // === Option-Based Approval Modal Keyboard Controls ===
         if let Some(approval) = self.approval.as_mut() {
+            if ctrl || alt || key.kind != KeyEventKind::Press {
+                return Action::None;
+            }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                     return self.resolve_approval(ApprovalChoice::Reject);
@@ -1006,7 +1042,7 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     return self.resolve_approval(ApprovalChoice::ApproveOnce);
                 }
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     if let Decision::Transaction(plan) | Decision::LiveProposal { plan, .. } =
                         &approval.decision
@@ -1028,7 +1064,7 @@ impl App {
                     }
                     return Action::None;
                 }
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 KeyCode::Char('v') | KeyCode::Char('V') => {
                     if let Decision::Transaction(plan) | Decision::LiveProposal { plan, .. } =
                         &approval.decision
@@ -1340,7 +1376,11 @@ impl App {
                     ensure!(!chat.args.no_index, "启动时已禁用索引");
                     chat.args.allow_project_context = true;
                     chat.args.confirm_tools = true;
-                    "已开启项目列表、读取和检索。批准后才会扫描并向模型发送结果。".into()
+                    if chat.shell_eligible() {
+                        "已开启项目读取、检索与 Shell。编辑和命令按当前权限审批。".into()
+                    } else {
+                        "已开启项目读取和检索，工具调用按当前权限审批。".into()
+                    }
                 }
                 "关闭" => {
                     chat.args.allow_project_context = false;
@@ -1356,14 +1396,14 @@ impl App {
                 "已清除文件与项目授权。含工具历史的对话请用 /new 重新开始。".into()
             }
             "/exit" | "/quit" => return Ok(true),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             "/txn" => {
                 self.approval =
                     transactions::preview(chat.cwd, chat.home, arg, &mut self.feed, &self.theme)?;
                 return Ok(false);
             }
             "/" | "/help" => {
-                if cfg!(any(target_os = "macos", target_os = "linux")) {
+                if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
                     format!("{HELP}\n/txn  本地文件事务、Diff 与撤销")
                 } else {
                     HELP.to_owned()
@@ -1619,7 +1659,7 @@ impl App {
                     format!("{:?}", chat.editable())
                 },
                 chat.args.allow_project_context,
-                cfg!(unix) && chat.mode() == "agent" && chat.args.allow_project_context,
+                chat.shell_eligible(),
                 chat.args.confirm_tools && !self.permission_mode.auto_approves_tools(),
                 !chat.args.no_session
             ),
@@ -1631,7 +1671,7 @@ impl App {
 
     fn update(&mut self, event: runtime::Event<'_>) {
         match event {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             runtime::Event::Proposal(proposal) => self.proposal = Some(proposal),
             runtime::Event::Start(step) => {
                 self.current_step = step;
@@ -1717,7 +1757,7 @@ impl App {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn commit_plan_to_feed(
         &mut self,
         chat: &Chat<'_>,
@@ -1734,7 +1774,7 @@ impl App {
         Ok(receipt)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn handle_live_proposal(
         &mut self,
         chat: &Chat<'_>,
@@ -1818,7 +1858,7 @@ impl App {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn review_proposal(
         &mut self,
         terminal: &mut DefaultTerminal,
@@ -1983,12 +2023,11 @@ impl App {
         });
         policy.observe_extended(ext_observer);
 
-        let shell_eligible =
-            cfg!(unix) && chat.mode() == "agent" && chat.args.allow_project_context;
+        let shell_eligible = chat.shell_eligible();
         let (sender, approvals) = mpsc::channel();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let (proposal_tx, proposals) = mpsc::channel();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         policy.on_proposal(move |proposal, responder| {
             proposal_tx
                 .send((proposal, responder))
@@ -2013,14 +2052,7 @@ impl App {
                         .as_str()
                         .or_else(|| shell_call.arguments["risk_level"].as_str())
                         .or_else(|| shell_call.arguments["riskLevel"].as_str());
-                    let core_risk = dimo_core::tools::shell::risk(&cmd);
-                    let risk = if explicit_risk.is_some() {
-                        classify_shell_risk(&cmd, explicit_risk)
-                    } else if matches!(core_risk, dimo_core::tools::shell::Risk::Destructive) {
-                        ShellRiskLevel::from_core_risk(core_risk)
-                    } else {
-                        classify_shell_risk(&cmd, None)
-                    };
+                    let risk = classify_shell_risk(&cmd, explicit_risk);
                     let mut feed = Feed::default();
                     if let Some(root) = &workspace {
                         feed.push(theme.muted, &format!("工作区  {root}"));
@@ -2033,16 +2065,20 @@ impl App {
                             risk.label()
                         ),
                     );
-                    feed.push(theme.text, &format!("\n  $ {cmd}\n"));
+                    if cfg!(windows) {
+                        feed.push(theme.muted, "Windows · cmd.exe /D /S /C · 命令可访问工作区外的资源");
+                    }
+                    feed.push(theme.text, &format!("\n  {cmd:?}\n"));
+                    if let Some(handle) = shell_call.arguments["handle"].as_str() {
+                        feed.push(theme.muted, &format!("任务  {handle:?}"));
+                    }
+                    if shell_call.arguments["background"] == true {
+                        feed.push(theme.warn, "后台运行");
+                    }
                     if let Some(reason) = shell_call.arguments["reason"].as_str() {
                         feed.push(theme.muted, &format!("说明  {reason}"));
                     }
-                    if calls.len() > 1 {
-                        feed.push(
-                            theme.muted,
-                            &format!("（本批次共含 {} 个工具调用）", calls.len()),
-                        );
-                    }
+                    ensure!(calls.len() == 1, "Shell 操作必须单独审批");
                     return sender
                         .send(Approval::new_shell(cmd, risk, feed, decision))
                         .map_err(|_| anyhow::anyhow!("审批窗口已关闭"));
@@ -2092,8 +2128,11 @@ impl App {
                     system.push_str("\nFor edits, use read_file on each target first, then call propose_edits (or create_file/delete_file/rename_file for file lifecycle changes) alone without mixing read/shell tools in the same batch. The user reviews each diff locally; once approved and applied you will receive the result and can continue remaining edits or summarize.");
                 }
             }
-            if shell_eligible && policy.enable_shell().is_ok() {
+            if shell_eligible {
+                policy.enable_shell()?;
                 system.push_str("\nWhen verification or build commands are needed, call run_shell alone (never batch with other tools); use output_slice on returned handles to inspect full output lines.");
+                #[cfg(windows)]
+                system.push_str(" Commands run on Windows in cmd.exe, not a Unix shell or PowerShell.");
             }
         }
         if policy.enabled() {
@@ -2182,7 +2221,7 @@ impl App {
                             ui.approval = Some(request);
                         }
                     }
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     if ui.approval.is_none()
                         && let Ok((proposal, responder)) = proposals.try_recv()
                     {
@@ -2210,7 +2249,7 @@ impl App {
                         };
                         let wheel = ui.approval.is_none() && matches!(&input, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown));
                         match ui.input(input) {
-                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                             Action::CommitLive(plan, responder) => {
                                 match ui.commit_plan_to_feed(chat, *plan) {
                                     Ok(receipt) => {
@@ -2291,7 +2330,7 @@ impl App {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn forget_snapshots(messages: &mut Vec<Value>) {
     let has_explicit_snapshot = messages.iter().any(|message| {
         message["role"] == "tool"
@@ -2319,6 +2358,11 @@ pub(crate) fn is_fatal_io(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::NotConnected
     ) {
+        return true;
+    }
+    #[cfg(windows)]
+    // ERROR_INVALID_HANDLE, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED.
+    if matches!(err.raw_os_error(), Some(6 | 109 | 232 | 233)) {
         return true;
     }
     #[cfg(unix)]
@@ -2402,7 +2446,8 @@ fn probe_tty_alive() -> bool {
 
 #[cfg(not(unix))]
 fn probe_tty_alive() -> bool {
-    true
+    use std::io::IsTerminal;
+    io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
 const MAX_CONSECUTIVE_INPUT_ERRORS: u8 = 3;
@@ -2494,26 +2539,43 @@ struct ShutdownSignals {
     sighup: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    break_signal: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    logoff: tokio::signal::windows::CtrlLogoff,
+    #[cfg(windows)]
+    shutdown: tokio::signal::windows::CtrlShutdown,
 }
 
 impl ShutdownSignals {
-    fn register() -> Self {
+    fn register() -> io::Result<Self> {
         #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Self {
-                triggered: Arc::new(AtomicBool::new(false)),
-                sigterm: signal(SignalKind::terminate()).ok(),
-                sighup: signal(SignalKind::hangup()).ok(),
-                sigint: signal(SignalKind::interrupt()).ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {
-                triggered: Arc::new(AtomicBool::new(false)),
-            }
-        }
+        use tokio::signal::unix::{SignalKind, signal};
+        #[cfg(windows)]
+        use tokio::signal::windows;
+        Ok(Self {
+            triggered: Arc::new(AtomicBool::new(false)),
+            #[cfg(unix)]
+            sigterm: signal(SignalKind::terminate()).ok(),
+            #[cfg(unix)]
+            sighup: signal(SignalKind::hangup()).ok(),
+            #[cfg(unix)]
+            sigint: signal(SignalKind::interrupt()).ok(),
+            #[cfg(windows)]
+            interrupt: windows::ctrl_c()?,
+            #[cfg(windows)]
+            break_signal: windows::ctrl_break()?,
+            #[cfg(windows)]
+            close: windows::ctrl_close()?,
+            #[cfg(windows)]
+            logoff: windows::ctrl_logoff()?,
+            #[cfg(windows)]
+            shutdown: windows::ctrl_shutdown()?,
+        })
     }
 
     fn is_triggered(&self) -> bool {
@@ -2544,10 +2606,16 @@ impl ShutdownSignals {
                 _ = recv_opt(&mut self.sigint) => self.trigger(),
             }
         }
-        #[cfg(not(unix))]
-        {
-            std::future::pending::<()>().await
+        #[cfg(windows)]
+        tokio::select! {
+            _ = self.interrupt.recv() => self.trigger(),
+            _ = self.break_signal.recv() => self.trigger(),
+            _ = self.close.recv() => self.trigger(),
+            _ = self.logoff.recv() => self.trigger(),
+            _ = self.shutdown.recv() => self.trigger(),
         }
+        #[cfg(not(any(unix, windows)))]
+        std::future::pending::<()>().await;
     }
 }
 
@@ -2576,22 +2644,16 @@ async fn next_input_or_shutdown(signals: &mut ShutdownSignals) -> io::Result<Opt
 pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()> {
     chat.offer_workspace();
     install_terminal_panic_hook();
-    let mut signals = ShutdownSignals::register();
+    let mut signals = ShutdownSignals::register()?;
     if !probe_tty_alive() {
         return Ok(());
     }
     let _restore = Restore;
-    let mut terminal = match init_terminal() {
+    let mut terminal = match init_terminal(true) {
         Ok(term) => term,
         Err(err) if is_fatal_io(&err) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    if let Err(err) = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture) {
-        if is_fatal_io(&err) {
-            return Ok(());
-        }
-        return Err(err.into());
-    }
     let mut app = App {
         aux_model: AuxModelInfo::from_config(chat.cfg, chat.provider),
         current_model: chat.model.to_owned(),
@@ -2618,7 +2680,7 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
             app.input(ev)
         };
         let question = match action {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Action::Commit(plan) => {
                 let changes_files = plan.changes_files();
                 match app.commit_plan_to_feed(chat, *plan) {
@@ -2670,20 +2732,11 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
                 if signals.is_triggered() || !probe_tty_alive() {
                     break;
                 }
-                terminal = match init_terminal() {
+                terminal = match init_terminal(app.mouse_enabled) {
                     Ok(term) => term,
                     Err(err) if is_fatal_io(&err) => break,
                     Err(err) => return Err(err.into()),
                 };
-                if let Err(err) = execute!(io::stdout(), EnableBracketedPaste) {
-                    if is_fatal_io(&err) {
-                        break;
-                    }
-                    return Err(err.into());
-                }
-                if app.mouse_enabled {
-                    let _ = execute!(io::stdout(), EnableMouseCapture);
-                }
                 if let Err(err) = terminal.clear() {
                     if is_fatal_io(&err) {
                         break;
@@ -2702,6 +2755,10 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
                 continue;
             }
             Action::Exit => break,
+            Action::Mention(path) => {
+                app.authorize_mention(chat, &path);
+                continue;
+            }
             Action::Submit(text) if text.starts_with('/') => {
                 match app.command(&text, chat, &mut history) {
                     Ok(true) => break,
@@ -2757,7 +2814,7 @@ pub(super) async fn run(chat: &mut Chat<'_>, mut history: History) -> Result<()>
         if signals.is_triggered() {
             break;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let result = match (result, app.proposal.take()) {
             (Ok(Some(mut messages)), Some(proposal)) => {
                 let review = app
@@ -2946,6 +3003,34 @@ mod tests {
             &mut chat,
             &mut Terminal::new(TestBackend::new(120, 30))?,
         )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_requires_project_consent_and_preserves_file_scopes() -> Result<()> {
+        with_screen(|app, chat, terminal| {
+            let mut history = History::default();
+            chat.offer_workspace();
+            assert!(!chat.prepare()?.0.enabled());
+            assert!(!chat.shell_eligible());
+            terminal.draw(|frame| app.draw(frame, chat))?;
+            assert!(screen(terminal).join("").contains("/项目开启"));
+            app.command("/项目 开启", chat, &mut history)?;
+            assert!(chat.shell_eligible() && chat.args.confirm_tools);
+            assert!(chat.prepare()?.0.project_edits());
+            std::fs::create_dir(chat.cwd.join("src"))?;
+            std::fs::write(chat.cwd.join("src/sample.rs"), "sample")?;
+            app.authorize_mention(chat, "src/sample.rs");
+            assert!(chat.workspace_edits());
+            app.command("/项目 关闭", chat, &mut history)?;
+            assert!(!chat.shell_eligible() && !chat.prepare()?.0.enabled());
+            app.command(r"/编辑 src\sample.rs", chat, &mut history)?;
+            assert_eq!(chat.editable(), &["src/sample.rs"]);
+            assert!(chat.args.confirm_tools && !chat.workspace_edits());
+            assert!(app.command(r"/读取 ..\outside", chat, &mut history).is_err());
+            assert_eq!(chat.args.allow_read, ["src/sample.rs"]);
+            Ok(())
+        })
     }
 
     #[cfg(unix)]
@@ -3247,7 +3332,7 @@ mod tests {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn full_source_view_auto_focuses_change_and_option_bar_approves_diff() -> Result<()> {
         with_screen(|app, chat, terminal| {
@@ -3345,7 +3430,7 @@ mod tests {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn switching_modes_preserves_history_and_gates_editing() -> Result<()> {
         use crate::{Args, Config, Store};
@@ -3426,12 +3511,17 @@ mod tests {
         app.input(Event::Key(KeyCode::Char('n').into()));
         assert!(!receiver.try_recv().unwrap());
 
-        // 4. 'y' immediately approves
+        // 4. A copy shortcut must not authorize anything; a standalone 'y' approves.
         let (decision, mut receiver) = oneshot::channel();
         let mut app = App {
             approval: Some(Approval::new_tool(Feed::default(), decision)),
             ..App::default()
         };
+        app.input(Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(app.approval.is_some());
         app.input(Event::Key(KeyCode::Char('y').into()));
         assert!(receiver.try_recv().unwrap());
     }
@@ -3855,6 +3945,23 @@ mod tests {
     }
 
     #[test]
+    fn unselected_references_remain_plain_text() -> Result<()> {
+        with_screen(|app, chat, _| {
+            app.cwd = chat.cwd.to_path_buf();
+            std::fs::write(chat.cwd.join("private.txt"), "private contents")?;
+            app.input(Event::Key(KeyCode::Char('@').into()));
+            app.input(Event::Key(KeyCode::Esc.into()));
+            app.input(Event::Paste("private.txt".into()));
+            let Action::Submit(prompt) = app.input(Event::Key(KeyCode::Enter.into())) else {
+                panic!("expected plain-text prompt");
+            };
+            assert_eq!(prompt, "@private.txt");
+            assert!(!chat.prepare()?.0.enabled());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn at_file_mention_large_paste_and_image_attachment_flow() -> Result<()> {
         with_screen(|app, chat, terminal| {
             app.cwd = chat.cwd.to_path_buf();
@@ -3869,9 +3976,18 @@ mod tests {
             for ch in "tvr".chars() {
                 app.input(Event::Key(KeyCode::Char(ch).into()));
             }
-            app.input(Event::Key(KeyCode::Tab.into()));
+            let Action::Mention(path) = app.input(Event::Key(KeyCode::Tab.into())) else {
+                panic!("expected explicit file selection");
+            };
+            app.authorize_mention(chat, &path);
             assert!(app.picker.is_none());
             assert_eq!(app.editor.text, "@src/tui/view.rs ");
+            assert_eq!(chat.args.allow_read, ["src/tui/view.rs"]);
+            assert!(chat.args.confirm_tools && !chat.args.allow_project_context);
+            assert!(chat.editable().is_empty());
+            let (policy, instructions) = chat.prepare()?;
+            assert!(policy.enabled() && !policy.project_edits());
+            assert!(!instructions.contains("fn main() {}"));
 
             // Large paste folds into badge and expands on Enter submit
             let big: String = (1..=10).map(|i| format!("row-{i}\n")).collect();
@@ -3888,6 +4004,7 @@ mod tests {
                 panic!("expected submit");
             };
             assert!(submitted.contains("@src/tui/view.rs"));
+            assert!(!submitted.contains("fn main() {}"));
             assert!(submitted.contains("row-1\n"));
             assert!(submitted.contains("row-10\n"));
             assert!(submitted.contains("shot.png"));
@@ -3896,7 +4013,7 @@ mod tests {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn wide_diff_approval_toggles_side_by_side_with_v_key() -> Result<()> {
         with_screen(|app, chat, terminal| {
@@ -4048,7 +4165,7 @@ mod tests {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn main_feed_folds_large_diff_to_single_line_and_opens_full_diff_viewer() -> Result<()> {
         with_screen(|app, chat, terminal| {
@@ -4119,7 +4236,7 @@ mod tests {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn full_access_and_accept_edits_auto_apply_multi_file_turn_without_stopping() -> Result<()> {
         use crate::{Args, Config, Store};
@@ -4320,6 +4437,10 @@ mod tests {
                     "expected errno {errno:?} to be fatal"
                 );
             }
+        }
+        #[cfg(windows)]
+        for code in [6, 109, 232, 233] {
+            assert!(is_fatal_io(&io::Error::from_raw_os_error(code)));
         }
         assert!(!is_fatal_io(&io::Error::new(
             io::ErrorKind::WouldBlock,

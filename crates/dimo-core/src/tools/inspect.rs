@@ -115,7 +115,7 @@ impl Policy {
                             part.push(c);
                             entries.insert(format!(
                                 "{}{}",
-                                part.display(),
+                                super::workspace_key(&part.to_string_lossy()),
                                 if part == rel { "" } else { "/" }
                             ));
                         }

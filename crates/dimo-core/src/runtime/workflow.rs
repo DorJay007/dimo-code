@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::Read,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Stdio,
+    time::Duration,
 };
 
 pub const PLAN_TOOL_NAME: &str = "update_plan";
@@ -286,21 +286,27 @@ pub(crate) async fn run_verify_command(
     cfg: &VerifyConfig,
 ) -> Result<VerifyOutcome> {
     ensure!(
-        policy.can_run_verify_command(),
+        policy.can_run_verify_command()
+            && policy.verify_config().is_some_and(|v| v.command == cfg.command),
         "当前权限模式不允许执行验证命令"
     );
     let root = policy.root_path().canonicalize()?;
     let cmd = cfg.command.clone();
     let timeout = cfg.timeout;
     let revoked = policy.revoked_receiver();
+    // Dropping the async caller detaches spawn_blocking; interrupt its child too.
+    let (cancel, _guard) = tokio::sync::oneshot::channel::<()>();
     tokio::task::spawn_blocking(move || -> Result<VerifyOutcome> {
+        let cancelled = || *revoked.borrow() || cancel.is_closed();
         let temp = tempfile::NamedTempFile::new()?;
         let output_file = temp.reopen()?;
-        let mut process = Command::new("/bin/sh");
-        crate::process_group::configure_process_group(&mut process);
+        #[cfg(windows)]
+        let mut process = shell::windows_command(&root, &cmd)?;
+        #[cfg(not(windows))]
+        let mut process = std::process::Command::new("/bin/sh");
+        #[cfg(not(windows))]
+        process.current_dir(&root).env("LANG", "en_US.UTF-8");
         process
-            .current_dir(&root)
-            .env("LANG", "en_US.UTF-8")
             .stdin(Stdio::null())
             .stdout(output_file.try_clone()?)
             .stderr(output_file);
@@ -317,51 +323,13 @@ pub(crate) async fn run_verify_command(
                 r#"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "ROOT")) (subpath "/private/tmp") (subpath "/private/var/folders") (literal "/dev/null"))"#,
             ])
             .args(["/bin/sh", "-c", &cmd]);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         process.args(["-c", &cmd]);
 
-        let mut child = process.spawn()?;
-        let pgid = child.id();
-        let started = Instant::now();
-        let mut timed_out = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    crate::process_group::reap_lingering_process_group(
-                        pgid,
-                        Duration::from_millis(50),
-                    );
-                    break status;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = crate::process_group::terminate_child_process_group(
-                        &mut child,
-                        crate::process_group::DEFAULT_GRACE_PERIOD,
-                    );
-                    return Err(err.into());
-                }
-            }
-            if *revoked.borrow() {
-                let _ = crate::process_group::terminate_child_process_group(
-                    &mut child,
-                    crate::process_group::DEFAULT_GRACE_PERIOD,
-                );
-                anyhow::bail!("验证命令已取消");
-            }
-            if started.elapsed() >= timeout {
-                timed_out = true;
-                let terminated = crate::process_group::terminate_child_process_group(
-                    &mut child,
-                    crate::process_group::DEFAULT_GRACE_PERIOD,
-                );
-                break match terminated {
-                    Some(status) => status,
-                    None => child.wait()?,
-                };
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        ensure!(!cancelled(), "验证命令已取消");
+        let mut child = crate::process_group::ProcessGroup::spawn(process)?;
+        let (status, timed_out) = child.wait_until(timeout, cancelled)?;
+        ensure!(!cancelled(), "验证命令已取消");
 
         let mut raw = Vec::new();
         let file = File::open(temp.path())?;
@@ -387,4 +355,28 @@ pub(crate) async fn run_verify_command(
         })
     })
     .await?
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_verification_requires_authorization_and_preserves_exit_status() -> Result<()> {
+    use crate::tools::Mode;
+
+    let root = tempfile::tempdir()?;
+    let mut policy = Policy::capture(Mode::Agent, root.path(), &[])?;
+    let cfg = VerifyConfig::new("echo verify-failed&exit /b 9", 0, Duration::from_secs(5));
+    policy.enable_workflow(None, Some(cfg.clone()));
+    assert!(run_verify_command(&policy, &cfg).await.is_err());
+    policy.require_approval(|_, decision| {
+        let _ = decision.send(true);
+        Ok(())
+    });
+    policy.enable_shell()?;
+    let outcome = run_verify_command(&policy, &cfg).await?;
+    assert_eq!(outcome.exit_code, Some(9));
+    assert!(!outcome.passed && !outcome.timed_out);
+    assert!(outcome.summary.contains("verify-failed"));
+    policy.revoke();
+    assert!(run_verify_command(&policy, &cfg).await.is_err());
+    Ok(())
 }

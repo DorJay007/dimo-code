@@ -13,28 +13,28 @@
 - 模型返回的思考内容和工具结果默认折叠。点击 ▸ 或按 Tab 查看详情，包括调用参数与实际返回内容；Tab / Shift+Tab 切换条目，Esc 收起。终端未启用鼠标报告时请使用键盘。思考详情仅留在当前界面，不写入会话。
 - Ctrl+C 停止本轮；Esc 在审批窗口拒绝调用，其他生成阶段停止本轮。取消不会把未完成的提问带入下一轮。空闲时 Ctrl+D 或 `/exit` 退出。
 - `/help` 查看快捷键，`/status` 查看授权，`/new` 新建对话。`/sessions` 列出最近会话，`/resume <ID>` 恢复；也可启动时加 `-c` 续聊最近会话。`--no-session` 不保存新会话。
-- 在 Unix 项目目录直接启动 `dimo`，默认提供项目列表、读取和检索。工具结果自动发送给模型，并可随会话重发。macOS/Linux 的 Agent 还可以为本轮用 `read_file` 读取的项目文件提议修改，无需 `/项目 开启`、`/读取` 或 `/编辑`。写入前审阅 Diff。Plan 和 Ask 只读。输入 `/项目` 查看范围，`/项目 关闭` 停用。
+- Windows 交互终端用 `/项目 开启` 或 `--allow-project-context` 开启项目访问；Unix 在普通项目目录默认开启。工具结果可随会话重发。Agent 可以为本轮用 `read_file` 读取的项目文件提议修改，默认写入前审阅 Diff。Plan 和 Ask 只读。输入 `/项目` 查看范围，`/项目 关闭` 停用。
 - 系统根目录、用户主目录及其上级、Dimo 数据目录内、`--no-index` 或显式限制到特定文件时，不自动提供项目工具。`./target/debug/dimo-code --allow-read Cargo.toml --confirm-tools` 只授权读取指定文件，并要求逐轮确认。
-- macOS 和 Linux 可输入 `/txn` 查看[本地文件事务](TRANSACTIONS.md)，用 `/txn preview plan.json` 审阅并批准编辑。文件事务独立于模型，使用六位确认码，不使用 `yes`。
+- 输入 `/txn` 查看[本地文件事务](TRANSACTIONS.md)，用 `/txn preview plan.json` 审阅并批准编辑。文件事务独立于模型。
 
 ## 让模型提议编辑
 
-macOS/Linux 的交互终端支持 OpenAI Compatible 和 Responses 工具调用。直接输入「优化 README.md」。如需限制为单个文件，可以在仓库根目录显式指定启动参数：
+交互终端支持 OpenAI Compatible 和 Responses 工具调用。开启项目访问后输入「优化 README.md」。如需限制为单个文件，可以在仓库根目录显式指定启动参数：
 
 ```sh
 ./target/release/dimo-code --agent-mode agent \
   --allow-read README.md --allow-edit README.md --confirm-tools
 ```
 
-输入「读取 README.md，改进第一段措辞，用 propose_edits 提交修改」。`--confirm-tools` 要求只读调用先输入 `yes`。当模型返回结构化提案时，界面自动打开本地 Diff；普通文本和 Markdown 代码块不会执行。翻到末页，手动输入六位确认码并回车才会写入。即使不加 `--confirm-tools`，写入也必须审批。Esc 或 Ctrl+C 拒绝。成功后可用 `/txn list` 和 `/txn undo <ID>` 查看、撤销。
+输入「读取 README.md，改进第一段措辞，用 propose_edits 提交修改」。在未开启项目访问的终端也可用 `@` 搜索并明确选中文件，授予该文件的读取权限；仅输入路径不会自动附带正文。默认「请求批准」模式下，`--confirm-tools` 让只读调用也先弹窗。模型返回编辑提案时，按 `d` 展开 Diff，`y` 批准本次，`Esc` 拒绝。成功后可用 `/txn list` 和 `/txn undo <ID>` 查看、撤销。
 
-- 如果通过启动参数授权，每个编辑目标都要同时传入 `--allow-read` 和 `--allow-edit`，可重复指定。项目检索、只读授权和 `agent` 模式本身都不授予编辑权限。`/status` 显示两个文件清单。
+- 单文件授权时，每个编辑目标都要同时传入 `--allow-read` 和 `--allow-edit`，可重复指定。`/status` 显示两个文件清单。仅授权读取文件不会授予编辑权限。
 - `propose_edits` 每轮只能单独调用，单包最多 128 KiB UTF-8 JSON，累计 2 MiB。普通只读调用参数仍限 8192 字节。每个文件可选一处唯一原文替换，或最多 256 个不重叠的原始行锚点操作。`stage:true` 仅暂存，最后省略 `stage` 或传 `false` 生成一份 Diff；详见[本地文件事务](TRANSACTIONS.md)。文件内容与读取版本不一致、审批后复核失败、未授权路径或混合工具调用都会阻止提交。
-- 审批结束不自动追加模型请求。会话记录审批结果，不把结构化提案、Diff 或确认码作为工具结果发送。成功写入后，只有项目工具的历史保留在本地，发送时重新核对版本；混有显式授权快照时清除旧工具调用与结果。已有磁盘分支不改写；模型的文字回答仍可能引用原文。`--no-session` 不禁用事务日志。
+- 审批通过后，模型可以根据写入结果继续处理任务。已有磁盘分支不改写；模型的文字回答仍可能引用原文。`--no-session` 不禁用事务日志。
 
 ## 单次调用与权限
 
-Unix + OpenAI Compatible / Responses 示例：`cargo run -p dimo-cli -- --no-session --mode json --agent-mode plan --allow-read Cargo.toml --max-turns 4 -p '读取 Cargo.toml 并提出升级计划'`。
+OpenAI Compatible / Responses 示例：`cargo run -p dimo-cli -- --no-session --mode json --agent-mode plan --allow-read Cargo.toml --max-turns 4 -p '读取 Cargo.toml 并提出升级计划'`。
 
 ask（默认）、plan、agent 的任务提示不同，默认均无工具。单次调用不支持 `--allow-edit`。可重复指定最多 16 个工作区相对路径，每个限 1 MiB UTF-8 独立普通文件，拒绝符号链接。请求前捕获内容，路径随工具定义发送，调用后将所读行发给供应商。除非指定 --no-session，结果随成功会话明文保存；续聊须重新授权并通过版本复核。不要授权敏感文件。--max-turns 包含最终回答，默认取配置 maxTurns 或 40，范围 1–100。取消、超限或工具错误不发布新会话。
 

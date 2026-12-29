@@ -113,7 +113,7 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn push_file_diff_card(&mut self, mut rich: Rich, detail: Detail) -> usize {
         self.flush_with_default_theme();
         self.table_start = None;
@@ -148,7 +148,7 @@ impl Feed {
         idx
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[allow(dead_code)]
     pub fn applied(&mut self, mut review: Feed) {
         let Some(&first) = review.details.items.keys().next() else {
@@ -2403,7 +2403,7 @@ impl App {
                     let rc = risk.color(&theme);
                     let line = Line::from(vec![
                         Span::styled(
-                            " Shell 命令审批  ",
+                            if cfg!(windows) { " Shell 命令审批 · cmd.exe  " } else { " Shell 命令审批  " },
                             theme.fg(rc).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -2425,7 +2425,7 @@ impl App {
                     false,
                     false,
                 ),
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 (
                     super::Decision::Transaction(plan)
                     | super::Decision::LiveProposal { plan, .. },
@@ -2668,7 +2668,8 @@ impl App {
                 }
                 (true, 0) => " 项目只读".to_owned(),
                 (true, count) => format!(" 项目+{count}文件"),
-                (false, 0) => " 无工具".to_owned(),
+                (false, 0) => " 项目关闭".to_owned(),
+                (false, count) if !chat.editable().is_empty() => format!(" 可读 {count} 文件"),
                 (false, count) => format!(" 只读 {count} 文件"),
             };
             push_segment(vec![Span::styled(access, theme.fg(theme.muted))], false);
@@ -2809,6 +2810,12 @@ impl App {
                     " 可以先输入下一条消息…"
                 } else if self.last_failed_prompt.is_some() {
                     " 按 Ctrl+R 重试上条失败提问，或输入新问题 /help"
+                } else if !chat.args.allow_project_context && chat.args.allow_read.is_empty() {
+                    if chat.args.no_index {
+                        " 输入问题 · 已禁用索引 · @ 授权读取 · /编辑 授权修改"
+                    } else {
+                        " 输入问题 · /项目 开启 授权可信项目 · @ 授权读取 · /编辑 授权修改"
+                    }
                 } else {
                     " 输入问题、@引用文件，或输入 / 查看命令"
                 };
@@ -2854,7 +2861,7 @@ impl App {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn inner_w_guess(body: Rect) -> usize {
     body.width.saturating_sub(2) as usize
 }

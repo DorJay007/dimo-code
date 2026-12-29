@@ -13,7 +13,7 @@ use dimo_core::{
     session::{Store, new_id},
     tools::{Mode, Policy, post_edit::PostEditCheckConfig, shell},
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use dimo_core::tools::ProposalDecision;
 use serde_json::{Value, json};
 use std::{
@@ -257,7 +257,7 @@ pub(crate) fn classify_error(error: &anyhow::Error) -> Value {
             "message": error.to_string()
         });
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(edit_err) = error.downcast_ref::<dimo_core::transaction::EditValidationFailure>() {
         return json!({
             "type": "error",
@@ -290,6 +290,12 @@ pub(crate) fn run_exec(
     home: &Path,
     store: &Store,
 ) -> Result<ExitCode> {
+    #[cfg(windows)]
+    let args = {
+        let mut args = args;
+        crate::normalize_file_args(&mut args.allow_read, &mut args.allow_edit);
+        args
+    };
     let json_mode = args.json;
     let ephemeral = args.ephemeral;
     let agent_mode = args.agent_mode.as_deref().unwrap_or("agent");
@@ -301,8 +307,8 @@ pub(crate) fn run_exec(
 
     if !args.allow_edit.is_empty() {
         ensure!(
-            cfg!(any(target_os = "macos", target_os = "linux")) && agent_mode == "agent",
-            "--allow-edit 仅支持 macOS/Linux 的 agent 模式"
+            cfg!(any(target_os = "macos", target_os = "linux", windows)) && agent_mode == "agent",
+            "--allow-edit 仅支持 Windows/macOS/Linux 的 agent 模式"
         );
         ensure!(
             args.allow_edit.iter().all(|path| args.allow_read.contains(path)),
@@ -392,7 +398,7 @@ pub(crate) fn run_exec(
     );
     policy.set_freeze_tools(true);
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if matches!(mode, Mode::Agent) && !args.allow_edit.is_empty() {
         policy.enable_edit_proposals(&args.allow_edit)?;
     }
@@ -429,8 +435,9 @@ pub(crate) fn run_exec(
         memory_snapshot = mem_store.startup_snapshot().to_owned();
         policy.enable_memory_store(Arc::new(mem_store));
     }
-    if cwd.join(".git").exists()
-        && (args.allow_project_context || args.workspace_context || !args.allow_read.is_empty())
+    if (args.allow_project_context
+        || (!cfg!(windows) && (args.workspace_context || !args.allow_read.is_empty())))
+        && cwd.join(".git").exists()
     {
         policy.enable_git_tools(matches!(mode, Mode::Agent) && perm_mode.allows_shell());
     }
@@ -508,7 +515,7 @@ pub(crate) fn run_exec(
     }
 
     let applied_edits = Arc::new(AtomicUsize::new(0));
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let home_dir = home.to_path_buf();
         let allow_apply = perm_mode.auto_approves_edits();
@@ -543,7 +550,7 @@ pub(crate) fn run_exec(
         });
     }
 
-    let shell_enabled = cfg!(unix)
+    let shell_enabled = cfg!(any(unix, windows))
         && matches!(mode, Mode::Agent)
         && perm_mode.allows_shell()
         && (args.allow_project_context || args.verify_cmd.is_some());
@@ -555,7 +562,11 @@ pub(crate) fn run_exec(
                     return true;
                 }
                 let cmd = call.arguments["command"].as_str().unwrap_or_default();
-                allow_destructive || !matches!(shell::risk(cmd), shell::Risk::Destructive)
+                allow_destructive || if cfg!(windows) {
+                    matches!(shell::risk(cmd), shell::Risk::ReadOnly)
+                } else {
+                    !matches!(shell::risk(cmd), shell::Risk::Destructive)
+                }
             });
             let _ = decision.send(approved);
             Ok(())
@@ -589,6 +600,8 @@ pub(crate) fn run_exec(
     }
     if shell_enabled {
         system.push_str("\nWhen verification or build commands are needed, call run_shell alone (never batch with other tools).");
+        #[cfg(windows)]
+        system.push_str(" Commands run on Windows in cmd.exe, not a Unix shell or PowerShell.");
     }
     if !skills_catalog.is_empty() {
         system.push('\n');
@@ -910,7 +923,7 @@ pub(crate) fn run_exec(
             turn,
             |ev| {
                 match ev {
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     Event::Proposal(_) => anyhow::bail!("无头模式缺少编辑审批处理器"),
                     Event::Start(step) => {
                         turns = step;

@@ -252,7 +252,9 @@ fn has_shell_file_read_command(command: &str) -> bool {
             if matches!(base, "env" | "command" | "time" | "nice" | "nohup") {
                 continue;
             }
-            if matches!(base, "sed" | "cat" | "head" | "tail" | "nl") {
+            if matches!(base, "sed" | "cat" | "head" | "tail" | "nl")
+                || (cfg!(windows) && base.eq_ignore_ascii_case("type"))
+            {
                 return true;
             }
             break;
@@ -261,7 +263,7 @@ fn has_shell_file_read_command(command: &str) -> bool {
     false
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn is_anchor_or_match_edit_failure(failure: &crate::transaction::EditValidationFailure) -> bool {
     matches!(
         failure.kind,
@@ -367,7 +369,7 @@ impl LoopGuard {
             .retain(|_, record| record.message_index >= self.compaction_cut);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn on_edit_validation_failure(
         &mut self,
         failure: &crate::transaction::EditValidationFailure,
@@ -395,6 +397,8 @@ impl LoopGuard {
         if self.edit_anchor_failures.is_empty() || !has_shell_file_read_command(command) {
             return None;
         }
+        #[cfg(windows)]
+        let command = command.replace('\\', "/");
         let mut matched: Vec<&str> = self
             .edit_anchor_failures
             .iter()

@@ -9,5 +9,7 @@ pub mod runtime;
 pub mod session;
 pub mod skills;
 pub mod tools;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod transaction;
+#[cfg(windows)]
+mod windows_fs;

@@ -1,4 +1,4 @@
-# Rust 本地项目检索（Unix 预览）
+# Rust 本地项目检索
 
 `cargo build --release --locked` 后在项目根目录运行。以下命令扫描当前目录、写入本地缓存，不需要 BYOK，也不下载模型：
 
@@ -15,7 +15,7 @@ bin=./target/release/dimo-code
 
 默认 `--rank hybrid` 融合 BM25、路径、符号与调用关系，并对部分中文术语扩词。Tree-sitter 支持 Rust、JS、TS、Python、Go、Java、C、C++，其他文本按行分块。图关系仅为同名候选，不做类型解析。`--rank bm25` 可单测词法排序。可将 `DIMO_EMBED_MODEL` 指向可信本地 Model2Vec 目录的绝对路径（tokenizer.json、model.safetensors、config.json），启用 HNSW 和 `--rank vector`。检查 `index.semantic`，模型不可用时混合检索仍可用。评测输入是 `[问题, 相对路径]` 数组，须在索引范围外；本仓库用 `.dimoignore` 排除评测文件。十条样例仅用于回归，非独立质量基准。
 
-**授权范围**：交互终端在普通项目目录默认允许 `list_files` 和 `read_file` 从过滤后的索引列出路径、分页读取原文。项目调用按需扫描并自动向模型发送结果，可用 `--confirm-tools` 改为逐轮审批。单次调用不自动启用项目工具：`--allow-read` 仅授权指定快照；`--allow-project-context` 独立授权项目检索，允许模型多次索取路径、片段和符号关系，可能覆盖整个小文件，包括运行中新建的文件，但不提供这两个交互工具。项目查询前重新核对磁盘，`--context-window` 用于估算工具返回预算和模型请求体上限。
+**授权范围**：Windows 交互终端需用 `/项目 开启` 或 `--allow-project-context` 授权项目访问；Unix 交互终端在普通项目目录默认开启。Agent 可用 `list_files` 和 `read_file` 从过滤后的索引列出路径、分页读取原文。`--confirm-tools` 开启逐轮审批。单次调用不自动启用项目工具：`--allow-read` 仅授权指定快照；`--allow-project-context` 独立授权项目检索，允许模型多次索取路径、片段和符号关系，可能覆盖整个小文件，包括运行中新建的文件。项目查询前重新核对磁盘，`--context-window` 用于估算工具返回预算和模型请求体上限。
 
 项目工具结果绑定查询时的索引版本。交互模式下，索引改变后，`read_file` 会额外核对文件版本，未变的文件仍可复用。已变更、删除或不再可见的文件，以及旧目录列表和检索结果，在发送副本中替换为需重新读取的提示；同轮相关回答也会隐藏，保留本地审批结论。原会话日志不改写。发送前再次复核，期间版本又发生变化则停止。单次调用的 `--allow-project-context` 仍要求完整索引版本匹配，显式授权快照也不放宽。大项目需考虑额外遍历和内容校验开销。
 

@@ -42,27 +42,20 @@ fn try_native_clipboard(text: &str) -> bool {
 
     for &(program, args) in candidates {
         let mut cmd = Command::new(program);
-        dimo_core::process_group::configure_process_group(&mut cmd);
-        let Ok(mut child) = cmd
-            .args(args)
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+            .stderr(Stdio::null());
+        let Ok(mut child) = dimo_core::process_group::ProcessGroup::spawn(cmd) else {
             continue;
         };
         let wrote = child
-            .stdin
-            .take()
+            .take_stdin()
             .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
         if wrote && child.wait().is_ok_and(|status| status.success()) {
             return true;
         }
-        let _ = dimo_core::process_group::terminate_child_process_group(
-            &mut child,
-            std::time::Duration::from_millis(100),
-        );
+        let _ = child.terminate(std::time::Duration::from_millis(100));
     }
     false
 }

@@ -341,6 +341,10 @@ impl Rank {
 }
 
 pub fn graph(w: &Workspace, q: &str) -> Value {
+    #[cfg(windows)]
+    let normalized = q.contains('\\').then(|| q.replace('\\', "/"));
+    #[cfg(windows)]
+    let q = normalized.as_deref().unwrap_or(q);
     let mut rows = vec![];
     let mut frontier = BTreeSet::from([q.to_owned()]);
     let mut visited = BTreeSet::new();

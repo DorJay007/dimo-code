@@ -64,7 +64,7 @@ struct Args {
     no_session: bool,
     #[arg(long)]
     no_index: bool,
-    /// 授权本地项目索引，并允许向模型发送检索片段和符号关系
+    /// 授权项目索引与模型检索；交互 agent 可申请编辑和 Shell（Windows 默认关闭项目访问）
     #[arg(long, conflicts_with = "no_index")]
     allow_project_context: bool,
     /// 模型上下文窗口（Token），用于估算请求和工具结果预算
@@ -102,7 +102,7 @@ enum Command {
         #[arg(default_value = "list", value_parser = ["list"])]
         action: String,
     },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[command(about = "离线文件事务：预览编辑计划，按摘要批准，撤销或恢复")]
     Txn {
         #[arg(value_parser=["preview","apply","list","undo","redo","recover","prune"])]
@@ -220,7 +220,7 @@ impl Chat<'_> {
             _ => Mode::Ask,
         };
         let mut policy = Policy::capture(mode, self.cwd, &args.allow_read)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if !self.editable().is_empty() {
             policy.enable_edit_proposals(self.editable())?;
         }
@@ -257,8 +257,8 @@ impl Chat<'_> {
             memory_snapshot = mem_store.startup_snapshot().to_owned();
             policy.enable_memory_store(std::sync::Arc::new(mem_store));
         }
-        if self.cwd.join(".git").exists()
-            && (args.allow_project_context || args.workspace_context)
+        if (args.allow_project_context || (!cfg!(windows) && args.workspace_context))
+            && self.cwd.join(".git").exists()
         {
             policy.enable_git_tools(false);
         }
@@ -276,6 +276,9 @@ impl Chat<'_> {
         );
         if args.allow_project_context {
             system.push_str("\nUse local codebase-retrieval for task context and code-graph to check affected callers before proposing edits.");
+        }
+        if !args.allow_read.is_empty() {
+            system.push_str("\nFor authorized files, including @path references, use the read tool with the exact listed path (omit the @). Do not ask the user to paste the file.");
         }
         if !self.editable().is_empty() {
             system.push_str("\nWhen asked to edit, inspect the source first, then call propose_edits alone (without mixing read tools in the same batch). Only propose changes to listed editable paths. Once approved/applied you will receive the result and can continue remaining edits or summarize.");
@@ -327,13 +330,23 @@ impl Chat<'_> {
     }
 }
 
+// CLI paths use the same slash-separated identifiers as tool calls and transaction plans.
+#[cfg(windows)]
+fn normalize_file_args(read: &mut [String], edit: &mut [String]) {
+    for path in read.iter_mut().chain(edit) {
+        if path.contains('\\') {
+            *path = path.replace('\\', "/");
+        }
+    }
+}
+
 fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
     let (home, path) = config::paths()?;
     let cwd = std::path::absolute(a.cwd.as_deref().unwrap_or_else(|| ".".as_ref()))?
         .components()
         .collect::<PathBuf>();
     ensure!(cwd.is_dir(), "工作目录无效");
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if let Some(Command::Txn {
         action,
         input,
@@ -529,7 +542,17 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
         let data = match cmd {
             Command::Models => json!(providers),
             Command::Doctor { cache: false } => {
-                json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"configured":providers.iter().any(|p|p["configured"]==true),"tools":false,"readOptIn":cfg!(unix)})
+                json!({
+                    "version":env!("CARGO_PKG_VERSION"),
+                    "os":std::env::consts::OS,
+                    "arch":std::env::consts::ARCH,
+                    "configured":providers.iter().any(|p|p["configured"]==true),
+                    "tools":false,
+                    "readOptIn":cfg!(any(unix, windows)),
+                    "projectOptIn":cfg!(any(unix, windows)),
+                    "editOptIn":cfg!(any(target_os = "macos", target_os = "linux", windows)),
+                    "shellOptIn":cfg!(any(unix, windows)),
+                })
             }
             Command::Doctor { cache: true } => unreachable!(),
             _ => {
@@ -544,12 +567,14 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
     if !interactive && a.agent_mode.is_none() {
         a.agent_mode = Some("ask".into());
     }
+    #[cfg(windows)]
+    normalize_file_args(&mut a.allow_read, &mut a.allow_edit);
     if !a.allow_edit.is_empty() {
         ensure!(
-            cfg!(any(target_os = "macos", target_os = "linux"))
+            cfg!(any(target_os = "macos", target_os = "linux", windows))
                 && interactive
                 && a.agent_mode.as_deref().is_none_or(|mode| mode == "agent"),
-            "--allow-edit 仅支持 macOS/Linux 交互终端的 agent 模式"
+            "--allow-edit 仅支持 Windows/macOS/Linux 交互终端的 agent 模式"
         );
         ensure!(
             a.allow_edit.iter().all(|path| a.allow_read.contains(path)),
@@ -636,7 +661,7 @@ fn execute(mut a: Args, ndjson: bool) -> Result<ExitCode> {
     let answer = rt.block_on(async {
         let task = runtime::run(provider, turn, |ev| {
             let (kind, text) = match ev {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 Event::Proposal(_) => anyhow::bail!("非交互模式禁止编辑提案"),
                 Event::Start(step)=>{
                     turns=step;

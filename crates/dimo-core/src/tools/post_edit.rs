@@ -7,12 +7,13 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tree_sitter::Parser;
 
 const MAX_SYNTAX_DIAGNOSTICS_PER_FILE: usize = 8;
 const MAX_CHECK_OUTPUT_BYTES: usize = 1500;
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,9 +189,9 @@ fn plan_commands(root: &Path, modified_paths: &[String]) -> Vec<CheckCommand> {
     for py in py_files.into_iter().take(4) {
         commands.push(CheckCommand {
             tool: "py_compile",
-            program: "python3",
+            program: PYTHON,
             args: vec!["-m".into(), "py_compile".into(), py.clone()],
-            label: format!("python3 -m py_compile {py}"),
+            label: format!("{PYTHON} -m py_compile {py}"),
         });
     }
 
@@ -231,69 +232,25 @@ fn run_single_command(
     cmd: &CheckCommand,
     timeout: Duration,
     max_diagnostics: usize,
+    cancelled: &impl Fn() -> bool,
 ) -> Option<CheckResult> {
     let temp = tempfile::NamedTempFile::new().ok()?;
     let output_file = temp.reopen().ok()?;
     let mut process = Command::new(cmd.program);
-    crate::process_group::configure_process_group(&mut process);
     process
         .args(&cmd.args)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(output_file.try_clone().ok()?)
         .stderr(output_file);
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => return None,
-    };
-
-    let pgid = child.id();
-    let started = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                crate::process_group::reap_lingering_process_group(
-                    pgid,
-                    Duration::from_millis(50),
-                );
-                break status;
-            }
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    timed_out = true;
-                    let terminated = crate::process_group::terminate_child_process_group(
-                        &mut child,
-                        crate::process_group::DEFAULT_GRACE_PERIOD,
-                    );
-                    break match terminated {
-                        Some(st) => st,
-                        None => {
-                            return Some(CheckResult {
-                                tool: cmd.tool,
-                                status: "timeout",
-                                diagnostics: vec![format!(
-                                    "{} timed out after {}ms",
-                                    cmd.label,
-                                    timeout.as_millis()
-                                )],
-                            });
-                        }
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = crate::process_group::terminate_child_process_group(
-                    &mut child,
-                    crate::process_group::DEFAULT_GRACE_PERIOD,
-                );
-                return None;
-            }
-        }
-    };
-
+    if cancelled() {
+        return None;
+    }
+    let mut child = crate::process_group::ProcessGroup::spawn(process).ok()?;
+    let (status, timed_out) = child.wait_until(timeout, cancelled).ok()?;
+    if cancelled() {
+        return None;
+    }
     if timed_out {
         return Some(CheckResult {
             tool: cmd.tool,
@@ -351,13 +308,23 @@ pub(crate) async fn run_checks(policy: &Policy, modified_paths: &[String]) -> Ve
     let config = policy.post_edit_check_config().clone();
     let root: PathBuf = policy.root_path().to_path_buf();
     let paths = modified_paths.to_vec();
+    let revoked = policy.revoked_receiver();
+    let (cancel, _guard) = tokio::sync::oneshot::channel::<()>();
     tokio::task::spawn_blocking(move || {
+        let cancelled = || *revoked.borrow() || cancel.is_closed();
         let commands = plan_commands(&root, &paths);
         let mut results = Vec::new();
         for cmd in &commands {
-            if let Some(result) =
-                run_single_command(&root, cmd, config.timeout, config.max_diagnostics)
-            {
+            if cancelled() {
+                break;
+            }
+            if let Some(result) = run_single_command(
+                &root,
+                cmd,
+                config.timeout,
+                config.max_diagnostics,
+                &cancelled,
+            ) {
                 results.push(result);
             }
         }
@@ -460,7 +427,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn post_edit_checks_strictly_respect_permissions() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -501,8 +468,7 @@ mod tests {
         })?;
         assert!(policy.post_edit_check_allowed());
         let results = run_checks(&policy, &["broken.py".into()]).await;
-        // python3 is standard on macOS/Linux; if present, assert structured failure diagnostic.
-        if Command::new("python3").arg("--version").output().is_ok() {
+        if Command::new(PYTHON).arg("--version").output().is_ok() {
             assert_eq!(results.len(), 1, "expected py_compile failure: {results:?}");
             assert_eq!(results[0].tool, "py_compile");
             assert_eq!(results[0].status, "failed");

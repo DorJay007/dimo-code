@@ -3,7 +3,7 @@ use dimo_core::{
     config::Protocol,
     runtime::{FailedDraft, RequestError},
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use dimo_core::transaction::{EditValidationFailure, TransactionFailure};
 use ratatui::style::{Color, Modifier, Style};
 use std::time::Duration;
@@ -58,12 +58,12 @@ impl ErrorReport {
     /// (`EditValidationFailure`, `TransactionFailure`, `RequestError`, `FailedDraft`)
     /// along the error chain before falling back to message classification.
     pub(super) fn from_anyhow(error: &anyhow::Error, ctx: &ErrorContext<'_>) -> Self {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(edit_err) = error.downcast_ref::<EditValidationFailure>() {
             return Self::from_edit_validation_failure(edit_err, error);
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(txn_err) = error.downcast_ref::<TransactionFailure>() {
             return Self::from_transaction_failure(txn_err, error);
         }
@@ -93,7 +93,7 @@ impl ErrorReport {
         Self::from_message(error, ctx, had_partial, txn_state)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn from_edit_validation_failure(
         failure: &EditValidationFailure,
         error: &anyhow::Error,
@@ -123,7 +123,7 @@ impl ErrorReport {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn from_transaction_failure(
         failure: &TransactionFailure,
         error: &anyhow::Error,
@@ -773,7 +773,7 @@ mod tests {
         assert!(sse_report.title.contains("流式输出意外中断"));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn transaction_failure_surfaces_full_message_even_with_stale_request_error() {
         let stale_req = RequestError {

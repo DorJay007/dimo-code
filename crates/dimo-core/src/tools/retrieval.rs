@@ -77,6 +77,14 @@ pub(super) fn tokens(text: &str, mut emit: impl FnMut(String)) {
     }
 }
 
+pub(super) fn slash_path(path: String) -> String {
+    if path.contains('\\') {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
+}
+
 #[derive(Default)]
 struct Doc {
     len: usize,
@@ -122,7 +130,7 @@ impl Index {
     pub(super) fn search(&self, files: &BTreeMap<String, String>, args: &Value) -> Result<String> {
         let q = parse(args)?;
         let limit = q.top_k.unwrap_or(6);
-        let prefix = q.path_prefix.unwrap_or_default().replace('\\', "/");
+        let prefix = slash_path(q.path_prefix.unwrap_or_default());
         let mut terms = BTreeSet::new();
         tokens(&q.query, |t| {
             terms.insert(t);

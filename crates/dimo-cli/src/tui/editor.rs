@@ -126,6 +126,11 @@ impl Editor {
     }
 
     pub fn scan_image_paths_in(&mut self, text: &str, cwd: &Path) {
+        // A selected @path can contain spaces. Never reinterpret part of it as
+        // an independent local image attachment. Explicit image pastes still work.
+        if text.split_whitespace().any(|word| word.starts_with('@')) {
+            return;
+        }
         for candidate in extract_path_candidates(text) {
             if let Some(att) = resolve_image_path(candidate, cwd) {
                 let _ = self.add_attachment(att);
@@ -493,6 +498,10 @@ fn unescape_shell_path(raw: &str) -> String {
     {
         return trimmed[1..trimmed.len() - 1].to_owned();
     }
+    if cfg!(windows) {
+        // Native paths use backslashes as separators, not shell escapes.
+        return trimmed.replace("\\ ", " ");
+    }
     let mut out = String::with_capacity(trimmed.len());
     let mut chars = trimmed.chars();
     while let Some(c) = chars.next() {
@@ -509,7 +518,7 @@ fn unescape_shell_path(raw: &str) -> String {
 
 pub(super) fn resolve_image_path(raw: &str, cwd: &Path) -> Option<ImageAttachment> {
     let cleaned = unescape_shell_path(raw);
-    if cleaned.is_empty() || cleaned.contains('\n') {
+    if cleaned.is_empty() || cleaned.starts_with('@') || cleaned.contains('\n') {
         return None;
     }
     let candidate = if let Some(rest) = cleaned.strip_prefix("~/") {
@@ -584,7 +593,7 @@ pub(super) fn parse_editor_command(cmd: &str) -> Vec<String> {
             Some(q) if c == q => quote = None,
             Some(_) => current.push(c),
             None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '\\' => {
+            None if c == '\\' && !cfg!(windows) => {
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
@@ -731,6 +740,18 @@ mod tests {
     }
 
     #[test]
+    fn file_references_do_not_attach_unrelated_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("shot.png"), b"private").unwrap();
+        fs::write(tmp.path().join("@shot.png"), b"private").unwrap();
+        let mut editor = Editor::default();
+        editor.paste("@shot.png", tmp.path());
+        editor.scan_image_paths_in("check @my shot.png", tmp.path());
+        assert!(editor.attachments.is_empty());
+        assert_eq!(editor.text, "@shot.png");
+    }
+
+    #[test]
     fn parses_external_editor_command_and_edits_via_temp_file() {
         assert_eq!(
             parse_editor_command("code --wait --new-window"),
@@ -739,6 +760,11 @@ mod tests {
         assert_eq!(
             parse_editor_command("\"/Applications/My Editor/bin\" -w"),
             vec!["/Applications/My Editor/bin", "-w"]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            parse_editor_command(r"C:\Tools\edit.exe --wait"),
+            vec![r"C:\Tools\edit.exe", "--wait"]
         );
         #[cfg(unix)]
         {

@@ -21,7 +21,7 @@ pub struct Detail {
 }
 
 impl Detail {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn bytes(&self) -> usize {
         self.text.len()
             + self.before.as_ref().map_or(0, String::len)
@@ -39,7 +39,7 @@ impl Detail {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[allow(dead_code)]
     pub fn file(
         title: String,
@@ -58,7 +58,7 @@ impl Detail {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn file_with_diff(
         title: String,
         text: String,
@@ -676,7 +676,7 @@ impl Details {
                             theme.fg(theme.muted)
                         },
                     ));
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     if changed
                         && viewer.search_query.is_empty()
                         && row_idx < left_lines.len()
@@ -697,7 +697,7 @@ impl Details {
                             theme,
                         );
                     }
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                     push_highlighted_spans(
                         &mut spans,
                         &l_clipped,
@@ -714,7 +714,7 @@ impl Details {
                             theme.fg(theme.muted)
                         },
                     ));
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     if changed
                         && viewer.search_query.is_empty()
                         && row_idx < left_lines.len()
@@ -735,7 +735,7 @@ impl Details {
                             theme,
                         );
                     }
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                     push_highlighted_spans(
                         &mut spans,
                         &r_clipped,
@@ -750,7 +750,7 @@ impl Details {
             return true;
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if viewer.diff_view
             && let Some(patch) = item.patch.as_deref()
         {
@@ -968,7 +968,7 @@ fn build_bottom_bar<'a>(
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn push_inline_clipped_spans<'a>(
     spans: &mut Vec<Span<'a>>,
     segs: &[(&str, bool)],
@@ -1000,7 +1000,7 @@ fn push_inline_clipped_spans<'a>(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn build_unified_diff_rows<'a>(patch: &str, theme: &Theme) -> Vec<(String, Line<'a>)> {
     let mut out = Vec::new();
     let patch_lines: Vec<&str> = patch.split_terminator('\n').skip(2).collect();
