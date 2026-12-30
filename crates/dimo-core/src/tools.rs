@@ -40,7 +40,7 @@ enum Prepared {
 
 type Approval = dyn Fn(&[Call], tokio::sync::oneshot::Sender<bool>) -> Result<()> + Send + Sync;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Clone, Debug)]
 pub enum ProposalDecision {
     Applied {
@@ -52,7 +52,7 @@ pub enum ProposalDecision {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 type ProposalHandler = dyn Fn(
         crate::transaction::Proposal,
         tokio::sync::oneshot::Sender<ProposalDecision>,
@@ -127,7 +127,7 @@ pub struct Policy {
     editable: BTreeMap<String, String>,
     revoked: tokio::sync::watch::Sender<bool>,
     approval: Option<Arc<Approval>>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     proposal_handler: Option<Arc<ProposalHandler>>,
     index: Option<Arc<OnceLock<retrieval::Index>>>,
     project: Option<Arc<engine::Worker>>,
@@ -173,7 +173,7 @@ impl Policy {
             _ => false,
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn lifecycle(&self, calls: &[Call]) -> Result<crate::transaction::Proposal> {
         self.ensure_active()?;
         ensure!(self.project_edits(), "未授权项目编辑");
@@ -303,7 +303,7 @@ impl Policy {
             editable: BTreeMap::new(),
             revoked: self.revoked.clone(),
             approval: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             proposal_handler: None,
             index: self.index.clone(),
             project: self.project.clone(),
@@ -546,7 +546,8 @@ impl Policy {
         ensure!(paths.len() <= 16, "最多授权 16 个文件");
         let mut files = BTreeMap::new();
         for path in paths {
-            files.insert(path.clone(), snapshot(root, path)?);
+            let text = snapshot(root, path)?;
+            files.insert(workspace_key(path), text);
         }
         let versions: BTreeMap<String, String> = files
             .iter()
@@ -566,7 +567,7 @@ impl Policy {
             editable: BTreeMap::new(),
             revoked: tokio::sync::watch::channel(false).0,
             approval: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             proposal_handler: None,
             index: Some(Default::default()),
             project: None,
@@ -805,7 +806,7 @@ impl Policy {
         format!("{:x}", digest.finalize())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn record_self_edit_revisions(
         &self,
         messages: &[Value],
@@ -839,7 +840,7 @@ impl Policy {
         }
         Ok(())
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn on_proposal(
         &mut self,
         handler: impl Fn(
@@ -853,12 +854,12 @@ impl Policy {
         self.proposal_handler = Some(Arc::new(handler));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn has_proposal_handler(&self) -> bool {
         self.proposal_handler.is_some()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) async fn review_proposal(
         &self,
         proposal: crate::transaction::Proposal,
@@ -878,7 +879,7 @@ impl Policy {
         Ok(outcome)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn refresh_editable_snapshots(&mut self) -> Result<()> {
         if self.files.is_empty() {
             return Ok(());
@@ -912,20 +913,21 @@ impl Policy {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn enable_edit_proposals(&mut self, paths: &[String]) -> Result<()> {
         ensure!(matches!(self.mode, Mode::Agent), "编辑提案需要 agent 模式");
         self.editable = paths
             .iter()
             .map(|path| {
-                let version = self.versions.get(path).context("编辑目标必须已授权读取")?;
-                Ok((path.clone(), version.clone()))
+                let key = workspace_key(path);
+                let version = self.versions.get(&key).context("编辑目标必须已授权读取")?;
+                Ok((key, version.clone()))
             })
             .collect::<Result<_>>()?;
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn propose(&self, arguments: &Value) -> Result<crate::transaction::Proposal> {
         self.ensure_active()?;
         if self.project_edits() {
@@ -995,7 +997,7 @@ impl Policy {
         Ok(())
     }
     pub fn project_edits(&self) -> bool {
-        cfg!(any(target_os = "macos", target_os = "linux"))
+        cfg!(any(target_os = "macos", target_os = "linux", windows))
             && self.project_files
             && self.files.is_empty()
             && matches!(self.mode, Mode::Agent)
@@ -1325,7 +1327,19 @@ fn is_missing_or_empty_scope(value: &Value) -> bool {
     value.is_null() || value.as_object().is_some_and(|map| map.is_empty())
 }
 
+fn workspace_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
 fn is_safe_workspace_rel_path(path: &str) -> bool {
+    #[cfg(windows)]
+    if !crate::windows_fs::valid_relative(path) {
+        return false;
+    }
     !path.is_empty()
         && !path.starts_with('/')
         && Path::new(path)
@@ -1348,9 +1362,9 @@ pub(crate) fn hash(line: &str) -> String {
 }
 
 #[cfg(unix)]
-pub(crate) fn snapshot(root: &Path, path: &str) -> Result<String> {
+fn open_snapshot(root: &Path, path: &str) -> Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags, openat};
-    use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Component};
+    use std::{fs::File, os::unix::fs::MetadataExt, path::Component};
     let mut dir = File::open(root)?;
     let mut parts = Path::new(path).components().peekable();
     while let Some(part) = parts.next() {
@@ -1365,15 +1379,25 @@ pub(crate) fn snapshot(root: &Path, path: &str) -> Result<String> {
     }
     let m = dir.metadata()?;
     ensure!(m.is_file() && m.nlink() == 1, "只允许独立普通文件");
+    Ok(dir)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn snapshot(root: &Path, path: &str) -> Result<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = open_snapshot(root, path)?;
+    #[cfg(windows)]
+    let file = crate::windows_fs::lock_parent(root, path, false, &mut Vec::new())?.read()?;
     let mut text = String::new();
-    dir.take(1048577).read_to_string(&mut text)?;
+    file.take(1048577).read_to_string(&mut text)?;
     ensure!(
         text.len() <= 1048576 && !text.contains('\0'),
         "仅支持 1 MiB 以内文本"
     );
     Ok(text)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn snapshot(_: &Path, _: &str) -> Result<String> {
     anyhow::bail!("本平台尚未开放文件访问")
 }
@@ -1450,10 +1474,13 @@ impl Call {
             args.len() <= limit,
             "工具参数超过 {limit} UTF-8 字节，请分块调用"
         );
+        let arguments = serde_json::from_str(args).map_err(|_| anyhow::anyhow!("工具参数不完整"))?;
+        #[cfg(windows)]
+        let arguments = crate::windows_fs::normalize_arguments(name, arguments);
         Ok(Self {
             id: id.into(),
             name: name.into(),
-            arguments: serde_json::from_str(args).map_err(|_| anyhow::anyhow!("工具参数不完整"))?,
+            arguments,
         })
     }
 }

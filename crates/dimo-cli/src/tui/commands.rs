@@ -43,14 +43,14 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         primary: "/编辑",
         aliases: &[],
         usage: "/编辑 <相对路径>",
-        description: "授权读取并允许提议修改（写入前审批）",
+        description: "授权读取并允许提议修改（按当前权限审批）",
         takes_arg: true,
     },
     SlashCommand {
         primary: "/项目",
         aliases: &[],
         usage: "/项目 [开启|关闭]",
-        description: "查看或切换本地项目索引与检索工具",
+        description: "授权项目检索、读取；agent 可申请编辑和 Shell",
         takes_arg: false,
     },
     SlashCommand {
@@ -144,7 +144,7 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         description: "切换终端鼠标捕获（关闭后可原生拖选文本，Alt+M）",
         takes_arg: false,
     },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     SlashCommand {
         primary: "/txn",
         aliases: &[],
@@ -179,7 +179,7 @@ pub(super) fn suggestions(input: &str, cwd: &Path) -> Vec<Suggestion> {
         match cmd {
             "/切换" | "/mode" => {
                 let modes = [
-                    ("agent", "自动检索/读取，修改前展示 Diff 审批"),
+                    ("agent", "读取与编辑已授权文件，按权限审批"),
                     ("plan", "只读分析与制定方案，不提议写入"),
                     ("ask", "轻量只读问答，不提议写入"),
                 ];
@@ -198,7 +198,7 @@ pub(super) fn suggestions(input: &str, cwd: &Path) -> Vec<Suggestion> {
                 let perms = [
                     ("请求批准", "ask", "◇ 工具审批与文件写入弹出选项卡片"),
                     ("接受编辑", "edits", "✎ 工作区编辑自动原子写入，保留 Diff 与撤销"),
-                    ("替我批准", "auto", "◆ 自动批准常规操作与编辑，高危命令仍提示"),
+                    ("替我批准", "auto", "◆ 自动批准常规操作与编辑，风险命令仍提示"),
                     ("完全访问", "full", "▲ 自动批准所有操作不弹窗打断"),
                 ];
                 return perms
@@ -231,7 +231,7 @@ pub(super) fn suggestions(input: &str, cwd: &Path) -> Vec<Suggestion> {
                     .collect();
             }
             "/项目" => {
-                return [("开启", "启用工作区本地索引与只读检索"), ("关闭", "停用项目工具")]
+                return [("开启", "授权项目检索与读取；agent 可申请编辑和 Shell"), ("关闭", "停用项目工具")]
                     .into_iter()
                     .filter(|(opt, _)| opt.starts_with(arg))
                     .map(|(opt, desc)| Suggestion {
@@ -319,6 +319,8 @@ pub(super) fn list_workspace_files(
     let mut files = Vec::new();
     collect_files(cwd, cwd, 0, skip_hidden, &mut files);
     let q = query.to_ascii_lowercase();
+    #[cfg(windows)]
+    let q = if q.contains('\\') { q.replace('\\', "/") } else { q };
     let mut matched: Vec<(u8, String)> = files
         .into_iter()
         .filter_map(|rel| {
@@ -368,8 +370,25 @@ fn collect_files(
         ) {
             continue;
         }
-        if skip_hidden && name_str.starts_with('.') {
+        if (skip_hidden && name_str.starts_with('.'))
+            || name_str.trim() != name_str
+            || name_str.contains('\\')
+            || name_str.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
             continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Junctions and other reparse points are not necessarily symlinks.
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if !entry.metadata().is_ok_and(|meta| {
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            }) {
+                continue;
+            }
         }
         let path = entry.path();
         let Ok(ft) = entry.file_type() else {

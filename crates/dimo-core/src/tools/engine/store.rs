@@ -31,6 +31,10 @@ pub struct Cache {
     pub vectors: vector::Vectors,
 }
 pub struct Workspace {
+    #[cfg(windows)]
+    _root_dir: fs::File,
+    #[cfg(windows)]
+    _cache_handles: (fs::File, fs::File),
     stamps: BTreeMap<PathBuf, Stamp>,
     refs: HashMap<Key, usize>,
     bytes: usize,
@@ -45,6 +49,50 @@ pub struct Workspace {
     pub needs_save: bool,
 }
 
+#[cfg(windows)]
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Stamp {
+    volume: u64,
+    file: u64,
+    created: Option<u64>,
+    modified: Option<u64>,
+    size: u64,
+    links: u64,
+    attributes: u64,
+    directory: bool,
+    dirty: bool,
+}
+
+#[cfg(windows)]
+fn stamp(path: &Path) -> Option<Stamp> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES,
+    };
+
+    // Capture identity and attributes from the same handle, including for
+    // replacements that preserve the previous file's size and timestamps.
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let info = winapi_util::file::information(&file).ok()?;
+    Some(Stamp {
+        volume: info.volume_serial_number(),
+        file: info.file_index(),
+        created: info.creation_time(),
+        modified: info.last_write_time(),
+        size: info.file_size(),
+        links: info.number_of_links(),
+        attributes: info.file_attributes(),
+        directory: info.file_attributes() & u64::from(FILE_ATTRIBUTE_DIRECTORY) != 0,
+        dirty: false,
+    })
+}
+
+#[cfg(not(windows))]
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Stamp {
     mtime: std::time::SystemTime,
@@ -52,6 +100,7 @@ struct Stamp {
     identity: (u64, i64, i64),
     directory: bool,
 }
+#[cfg(not(windows))]
 fn stamp(path: &Path) -> Option<Stamp> {
     let metadata = path.symlink_metadata().ok()?;
     #[cfg(unix)]
@@ -67,6 +116,21 @@ fn stamp(path: &Path) -> Option<Stamp> {
         identity,
         directory: metadata.is_dir(),
     })
+}
+
+// Verbatim Windows roots need native separators for watcher and stamp keys.
+pub(super) fn join_relative(root: &Path, rel: &str) -> PathBuf {
+    let mut path = root.to_owned();
+    path.extend(rel.split('/'));
+    path
+}
+
+fn relative(root: &Path, absolute: &Path) -> Result<String> {
+    let path = absolute.strip_prefix(root)?.to_str().context("非 UTF8 路径")?;
+    #[cfg(windows)]
+    return Ok(path.replace('\\', "/"));
+    #[cfg(not(windows))]
+    Ok(path.to_owned())
 }
 
 fn load_text(root: &Path, path: &str) -> Option<(String, Key)> {
@@ -96,10 +160,10 @@ pub(super) fn is_ignored_watch_path(root: &Path, path: &Path) -> bool {
             continue;
         };
         // Keep ignore-rule files watched so changes to .gitignore/.dimoignore still trigger rescan.
-        if matches!(name, ".gitignore" | ".dimoignore" | ".ignore") {
+        let lower = name.to_ascii_lowercase();
+        if IGNORE_FILES.contains(&lower.as_str()) {
             continue;
         }
-        let lower = name.to_ascii_lowercase();
         if lower.starts_with('.')
             || matches!(
                 lower.as_str(),
@@ -122,7 +186,65 @@ pub(super) fn is_ignored_watch_path(root: &Path, path: &Path) -> bool {
     false
 }
 
+const IGNORE_FILES: [&str; 3] = [".dimoignore", ".gitignore", ".ignore"];
+
+#[cfg(windows)]
+fn safe_ignore_files(dir: &Path) -> bool {
+    // The ignore walker reads these itself, outside snapshot(). Do not let
+    // a linked rule file direct it to read beyond the project.
+    IGNORE_FILES.iter().all(|name| {
+        match crate::windows_fs::read_file(&dir.join(name)) {
+            Ok(_) => true,
+            Err(err) => err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        }
+    })
+}
+
+#[cfg(windows)]
+fn excluded(attributes: u64) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    attributes & u64::from(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN) != 0
+}
+
+fn safe_entry(entry: &ignore::DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    if !entry.file_name().to_str().is_some_and(safe) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().is_ok_and(|m| {
+            !excluded(u64::from(m.file_attributes()))
+                && (!m.is_dir() || safe_ignore_files(entry.path()))
+        })
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+fn indexable_file(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && !excluded(u64::from(m.file_attributes())))
+    }
+    #[cfg(not(windows))]
+    path.is_file()
+}
+
 fn safe(name: &str) -> bool {
+    #[cfg(windows)]
+    if !crate::windows_fs::valid_relative(name) {
+        return false;
+    }
     let n = name.to_ascii_lowercase();
     !n.starts_with('.')
         && !n.chars().any(char::is_control)
@@ -197,10 +319,23 @@ impl Workspace {
     }
 
     pub fn open(root: &Path, home: &Path, rebuild: bool) -> Result<Self> {
-        ensure!(cfg!(unix), "项目索引目前仅支持 Unix");
+        ensure!(cfg!(any(unix, windows)), "本平台尚未开放项目索引");
+        #[cfg(windows)]
+        let root_dir = crate::windows_fs::open_dir(root)?;
         let root = root.canonicalize()?;
         ensure!(root.parent().is_some(), "不允许索引系统根目录");
-        let dir = home.join(format!(".local-index-v1-{}", identity(&root)));
+        let name = format!(".local-index-v1-{}", identity(&root));
+        #[cfg(windows)]
+        let (dir, cache_dir) = {
+            fs::create_dir_all(home)?;
+            let home_handle = crate::windows_fs::open_dir(home)?;
+            let dir = home.canonicalize()?.join(name);
+            crate::windows_fs::create_private_dir(&dir)?;
+            let handle = crate::windows_fs::check_private_dir(&dir)?;
+            (dir, (home_handle, handle))
+        };
+        #[cfg(not(windows))]
+        let dir = home.join(name);
         #[cfg(unix)]
         {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -214,6 +349,7 @@ impl Workspace {
                 "索引目录权限不安全"
             );
         }
+        #[cfg(not(windows))]
         let dir = dir.canonicalize()?;
         let cache = if rebuild {
             None
@@ -221,6 +357,10 @@ impl Workspace {
             load(&dir.join("index-v2.bin"))
         };
         Ok(Self {
+            #[cfg(windows)]
+            _root_dir: root_dir,
+            #[cfg(windows)]
+            _cache_handles: cache_dir,
             stamps: Default::default(),
             refs: Default::default(),
             bytes: 0,
@@ -235,6 +375,23 @@ impl Workspace {
             skipped: 0,
         })
     }
+    #[cfg(windows)]
+    pub(super) fn invalidate(&mut self, full: bool, paths: &std::collections::BTreeSet<PathBuf>) {
+        // A write notification can be the only evidence of an in-place edit
+        // when an editor restores the timestamp or the volume has coarse time.
+        if full {
+            self.stamps.clear();
+            return;
+        }
+        for path in paths {
+            if let Some(mark) = self.stamps.get_mut(path) {
+                mark.dirty = true;
+            } else if let Some(root) = self.stamps.get_mut(&self.root) {
+                root.dirty = true;
+            }
+        }
+    }
+
     pub fn reconcile(&mut self, cancel: &AtomicBool) -> Result<bool> {
         let mut changes = Vec::new();
         for (path, old) in &self.stamps {
@@ -264,17 +421,13 @@ impl Workspace {
                 || absolute
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with('.'))
-                || !absolute.is_file()
+                || !indexable_file(absolute)
         }) {
             return self.scan(cancel);
         }
         for absolute in changes {
             ensure!(!cancel.load(Ordering::Relaxed), "已取消");
-            let path = absolute
-                .strip_prefix(&self.root)?
-                .to_str()
-                .context("非 UTF8 路径")?
-                .to_owned();
+            let path = relative(&self.root, absolute)?;
             let current = stamp(absolute).context("索引期间文件消失")?;
             let loaded = load_text(&self.root, &path);
             ensure!(stamp(absolute) == Some(current), "索引期间文件变化");
@@ -328,6 +481,8 @@ impl Workspace {
         let mut paths = Vec::new();
         let mut stamps = BTreeMap::new();
         self.skipped = 0;
+        #[cfg(windows)]
+        ensure!(safe_ignore_files(&self.root), "忽略规则文件不安全");
         let walker = ignore::WalkBuilder::new(&self.root)
             .parents(false)
             .git_global(false)
@@ -335,7 +490,8 @@ impl Workspace {
             .require_git(false)
             .follow_links(false)
             .add_custom_ignore_filename(".dimoignore")
-            .filter_entry(|e| e.depth() == 0 || e.file_name().to_str().is_some_and(safe))
+            .ignore_case_insensitive(cfg!(windows))
+            .filter_entry(safe_entry)
             .build();
         for e in walker {
             ensure!(!cancel.load(Ordering::Relaxed), "已取消");
@@ -345,7 +501,7 @@ impl Workspace {
                 stamps.insert(e.path().to_owned(), mark);
             }
             if e.file_type().is_some_and(|kind| kind.is_dir()) {
-                for ignore in [".dimoignore", ".gitignore", ".ignore"] {
+                for ignore in IGNORE_FILES {
                     let path = e.path().join(ignore);
                     if let Some(mark) = stamp(&path) {
                         stamps.insert(path, mark);
@@ -359,12 +515,7 @@ impl Workspace {
                 self.skipped += 1;
                 continue;
             }
-            let path = e
-                .path()
-                .strip_prefix(&self.root)?
-                .to_str()
-                .context("非 UTF8 路径")?;
-            paths.push(path.to_owned());
+            paths.push(relative(&self.root, e.path())?);
             ensure!(paths.len() <= 100000, "文件数超过 100000");
         }
         let mut live = BTreeMap::new();
@@ -376,7 +527,7 @@ impl Workspace {
             let data = batch
                 .par_iter()
                 .filter_map(|path| {
-                    let absolute = self.root.join(path);
+                    let absolute = join_relative(&self.root, path);
                     let (text, id) = if self
                         .stamps
                         .get(&absolute)
@@ -457,11 +608,22 @@ impl Workspace {
     }
 }
 fn load(p: &Path) -> Option<Cache> {
-    let m = fs::symlink_metadata(p).ok()?;
-    if !m.is_file() || m.len() > MAX + 32 {
+    use std::io::Read;
+    #[cfg(windows)]
+    let file = crate::windows_fs::read_file(p).ok()?;
+    #[cfg(not(windows))]
+    let file = {
+        if !fs::symlink_metadata(p).ok()?.is_file() {
+            return None;
+        }
+        fs::File::open(p).ok()?
+    };
+    let size = file.metadata().ok()?.len();
+    if !(32..=MAX + 32).contains(&size) {
         return None;
     }
-    let b = fs::read(p).ok()?;
+    let mut b = Vec::with_capacity(size as usize);
+    file.take(size).read_to_end(&mut b).ok()?;
     let (sum, data) = b.split_at_checked(32)?;
     if digest(data) != sum {
         return None;

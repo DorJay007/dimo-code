@@ -64,6 +64,7 @@ impl PermissionMode {
         match self {
             Self::Ask => "工具审批与文件写入弹出交互式选项卡片",
             Self::AcceptEdits => "工作区文件编辑自动原子写入，保留 Diff 与撤销",
+            Self::AutoApprove if cfg!(windows) => "自动批准常规工具与编辑；非只读 Shell 仍需批准",
             Self::AutoApprove => "自动批准工作区常规工具与编辑，仅异常/冲突时提示",
             Self::FullAccess => "自动批准所有操作不弹窗打断（谨慎开启）",
         }
@@ -107,6 +108,7 @@ impl PermissionMode {
     pub fn auto_approves_shell(self, risk: ShellRiskLevel) -> bool {
         match self {
             Self::FullAccess => true,
+            Self::AutoApprove if cfg!(windows) => matches!(risk, ShellRiskLevel::ReadOnly),
             Self::AutoApprove => !matches!(risk, ShellRiskLevel::HighRisk),
             Self::Ask | Self::AcceptEdits => false,
         }
@@ -257,6 +259,7 @@ impl PermissionMenu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShellRiskLevel {
+    ReadOnly,
     WorkspaceWrite,
     ExternalNetwork,
     HighRisk,
@@ -265,14 +268,16 @@ pub(super) enum ShellRiskLevel {
 impl ShellRiskLevel {
     pub fn label(self) -> &'static str {
         match self {
+            Self::ReadOnly => "只读命令",
             Self::WorkspaceWrite => "工作区写入",
-            Self::ExternalNetwork => "外部网络",
+            Self::ExternalNetwork => "外部或未分类",
             Self::HighRisk => "高危命令",
         }
     }
 
     pub fn icon(self) -> &'static str {
         match self {
+            Self::ReadOnly => "◇",
             Self::WorkspaceWrite => "✎",
             Self::ExternalNetwork => "◈",
             Self::HighRisk => "▲",
@@ -281,18 +286,10 @@ impl ShellRiskLevel {
 
     pub fn color(self, theme: &Theme) -> Color {
         match self {
+            Self::ReadOnly => theme.accent,
             Self::WorkspaceWrite => theme.warn,
             Self::ExternalNetwork => theme.peach,
             Self::HighRisk => theme.error,
-        }
-    }
-
-    pub fn from_core_risk(risk: dimo_core::tools::shell::Risk) -> Self {
-        match risk {
-            dimo_core::tools::shell::Risk::Destructive => Self::HighRisk,
-            dimo_core::tools::shell::Risk::NetworkOrExternal => Self::ExternalNetwork,
-            dimo_core::tools::shell::Risk::WorkspaceWrite
-            | dimo_core::tools::shell::Risk::ReadOnly => Self::WorkspaceWrite,
         }
     }
 
@@ -311,16 +308,12 @@ impl ShellRiskLevel {
     }
 }
 
-/// Classifies a shell command into risk tiers, honoring explicit hints and
-/// `dimo_core::tools::shell::risk` destructive checks.
+/// A model-supplied hint cannot downgrade the local risk assessment.
 pub(super) fn classify_shell_risk(command: &str, explicit_hint: Option<&str>) -> ShellRiskLevel {
-    if let Some(level) = explicit_hint.and_then(ShellRiskLevel::parse_hint) {
-        return level;
-    }
-    if matches!(
-        dimo_core::tools::shell::risk(command),
-        dimo_core::tools::shell::Risk::Destructive
-    ) {
+    use dimo_core::tools::shell::Risk;
+    let core = dimo_core::tools::shell::risk(command);
+    let hint = explicit_hint.and_then(ShellRiskLevel::parse_hint);
+    if core == Risk::Destructive || hint == Some(ShellRiskLevel::HighRisk) {
         return ShellRiskLevel::HighRisk;
     }
     let lower = command.to_ascii_lowercase();
@@ -376,11 +369,17 @@ pub(super) fn classify_shell_risk(command: &str, explicit_hint: Option<&str>) ->
         "http://",
         "https://",
     ];
-    if net_patterns.iter().any(|p| lower.contains(p)) {
+    if net_patterns.iter().any(|p| lower.contains(p))
+        || hint == Some(ShellRiskLevel::ExternalNetwork)
+        || (cfg!(windows) && core == Risk::NetworkOrExternal)
+    {
         return ShellRiskLevel::ExternalNetwork;
     }
-
-    ShellRiskLevel::WorkspaceWrite
+    if core == Risk::ReadOnly && hint.is_none() {
+        ShellRiskLevel::ReadOnly
+    } else {
+        ShellRiskLevel::WorkspaceWrite
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,7 +422,7 @@ impl ApprovalOption {
             },
             Self {
                 choice: ApprovalChoice::AutoApproveSession,
-                label: "◆ 切换为「替我批准」",
+                label: "◆ 批准本次并切换为「替我批准」",
             },
             Self {
                 choice: ApprovalChoice::Reject,
@@ -440,7 +439,7 @@ impl ApprovalOption {
             },
             Self {
                 choice: ApprovalChoice::AutoApproveSession,
-                label: "◆ 切换为「替我批准」",
+                label: "◆ 批准本次并切换为「替我批准」",
             },
             Self {
                 choice: ApprovalChoice::Reject,
@@ -535,16 +534,28 @@ mod tests {
             classify_shell_risk("curl -s https://example.com", None),
             ShellRiskLevel::ExternalNetwork
         );
+        #[cfg(unix)]
         assert_eq!(
             classify_shell_risk("cargo test -p dimo-cli", None),
             ShellRiskLevel::WorkspaceWrite
         );
+        #[cfg(windows)]
+        {
+            let auto = PermissionMode::AutoApprove;
+            for command in ["del /q report.txt", "dir & erase report.txt", "unknown.exe"] {
+                assert!(!auto.auto_approves_shell(classify_shell_risk(command, Some("local"))));
+            }
+            assert!(auto.auto_approves_shell(classify_shell_risk("dir", None)));
+        }
         assert_eq!(
             classify_shell_risk("echo hi", Some("high_risk")),
             ShellRiskLevel::HighRisk
         );
         assert!(!PermissionMode::AutoApprove.auto_approves_shell(ShellRiskLevel::HighRisk));
-        assert!(PermissionMode::AutoApprove.auto_approves_shell(ShellRiskLevel::WorkspaceWrite));
+        assert_eq!(
+            PermissionMode::AutoApprove.auto_approves_shell(ShellRiskLevel::WorkspaceWrite),
+            !cfg!(windows)
+        );
         assert!(PermissionMode::FullAccess.auto_approves_shell(ShellRiskLevel::HighRisk));
     }
 }

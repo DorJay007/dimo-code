@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -9,9 +10,8 @@ use std::{
 use tempfile::TempDir;
 
 fn cli(d: &TempDir) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_dimo-code"));
-    c.env_clear()
-        .current_dir(d.path())
+    let mut c = support::cli();
+    c.current_dir(d.path())
         .env("DIMO_CODE_HOME", d.path())
         .env("NO_PROXY", "*");
     c
@@ -22,7 +22,7 @@ fn exchange(d: &TempDir, kind: &str, frames: &[Value], args: &[&str]) -> (Output
     (out, requests.pop().unwrap())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn assert_resume_blocked(workspace: &TempDir, args: &[&str], reason: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -202,7 +202,7 @@ fn cancel_during_followup_discards_session() {
     assert!(!d.path().join("sessions").exists());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn authorized_read_round_trip() {
     for chat in [true, false] {
@@ -274,7 +274,7 @@ fn authorized_read_round_trip() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn denied_or_exhausted_read_never_publishes() {
     let d = tempfile::tempdir().unwrap();
@@ -316,7 +316,7 @@ fn snapshot_rejects_links_and_traversal() {
     assert!(Policy::capture(Mode::Ask, p, &["a".into()]).is_err());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn inspect_snapshots_round_trip() {
     let d = tempfile::tempdir().unwrap();
@@ -346,7 +346,7 @@ fn inspect_snapshots_round_trip() {
     let flags = [
         "-p",
         "--allow-read",
-        "src/a.rs",
+        if cfg!(windows) { r"src\a.rs" } else { "src/a.rs" },
         "--allow-read",
         "src/b.rs",
         "--allow-read",
@@ -439,12 +439,12 @@ fn oversized_request_fails_before_network() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn completed(item: Value) -> Value {
     json!({"type":"response.completed","response":{"output":[item]}})
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn done() -> Value {
     completed(json!({"type":"message","content":[{"type":"output_text","text":"ok"}]}))
 }
@@ -453,7 +453,7 @@ fn request_body(raw: &str) -> Value {
     serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn checkpoint_is_reused_as_a_stable_prefix_and_raw_history_is_recoverable() {
     let protocol = "openai_responses";
@@ -509,7 +509,7 @@ fn checkpoint_is_reused_as_a_stable_prefix_and_raw_history_is_recoverable() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn context_rejection_retries_a_smaller_view_without_rewriting_history() {
     let protocol = "openai_responses";
@@ -560,7 +560,7 @@ fn context_rejection_retries_a_smaller_view_without_rewriting_history() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn long_tool_history_fits_and_resumes_without_losing_results() {
     for protocol in ["openai_compatible", "openai_responses"] {
@@ -642,7 +642,7 @@ fn long_tool_history_fits_and_resumes_without_losing_results() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn repeated_reads_keep_call_pairs_but_send_the_body_once() {
     let workspace = tempfile::tempdir().unwrap();
@@ -682,7 +682,7 @@ fn repeated_reads_keep_call_pairs_but_send_the_body_once() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn local_search_and_context_are_scoped() {
     let d = tempfile::tempdir().unwrap();
@@ -743,7 +743,7 @@ fn local_search_and_context_are_scoped() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn read_batches_preflight_order_and_limit() {
     let d = tempfile::tempdir().unwrap();
@@ -820,7 +820,7 @@ fn read_batches_preflight_order_and_limit() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn project_context_is_local() {
     let d = tempfile::tempdir().unwrap();
@@ -869,7 +869,7 @@ fn project_context_is_local() {
     assert!(!out.status.success());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn offline_index_reconciles_changes_and_ignores() {
     use std::fs;
@@ -887,6 +887,7 @@ fn offline_index_reconciles_changes_and_ignores() {
     write("private.rs", "fn greet() {}");
     write(".env", "greet");
     write("config.txt", "api_key = \"abcdefghijk\"");
+    #[cfg(unix)]
     std::os::unix::fs::symlink("a.rs", d.path().join("link.rs")).unwrap();
     let first = run(&["rebuild"]);
     assert_eq!(first["index"]["files"], 1);
@@ -1126,6 +1127,10 @@ fn doctor_default_remains_compatible_and_cache_probe_reports_hit_and_ttft() {
     let base_json: Value = serde_json::from_slice(&base.stdout).unwrap();
     assert!(base_json["version"].is_string());
     assert_eq!(base_json["tools"], false);
+    #[cfg(windows)]
+    for key in ["readOptIn", "editOptIn", "projectOptIn", "shellOptIn"] {
+        assert_eq!(base_json[key], true, "{key}");
+    }
 
     // `doctor --cache` probes two identical-prefix rounds and reports hit rate + TTFT
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

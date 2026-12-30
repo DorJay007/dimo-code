@@ -155,7 +155,7 @@ pub enum Event<'a> {
     Checkpoint(usize, Value, Usage),
     Tool(&'a Call, bool),
     ToolResult(&'a Call, &'a str),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Proposal(crate::transaction::Proposal),
     Text(&'a str),
     Thinking(&'a str),
@@ -371,7 +371,7 @@ pub async fn run_observed(
             let task = run_active(provider, turn, |event| {
                 match &event {
                     Event::Text(text) => partial.push_str(text),
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                     Event::Proposal(_) => proposed = true,
                     _ => {}
                 }
@@ -425,11 +425,11 @@ async fn run_active(
         .workflow_snapshot()
         .map(|wf| wf.verify_attempts)
         .unwrap_or(0);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let mut staged = crate::transaction::Staging::default();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let mut corrections = 0;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let mut applied_edits = 0usize;
     for step in 1..=turn.max_turns {
         if let Some(exceeded) = policy.budget_guardrails().check(
@@ -558,23 +558,23 @@ async fn run_active(
             emit(Event::Budget(budget))?;
         }
         if calls.is_empty() {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             ensure!(!staged.pending(), "模型未提交已暂存的编辑，未写入文件");
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             let final_text = if text.is_empty() && applied_edits > 0 {
                 "已完成文件修改。".to_owned()
             } else {
                 ensure!(!text.is_empty(), "未收到文本回答");
                 text
             };
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             let final_text = {
                 ensure!(!text.is_empty(), "未收到文本回答");
                 text
             };
 
             // Optional Verify state-machine loop (strictly permission-gated & append-only).
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if applied_edits > 0
                 && policy.can_run_verify_command()
                 && let Some(verify_cfg) = policy.verify_config().cloned()
@@ -699,7 +699,7 @@ async fn run_active(
             calls.len() <= 16 && calls.iter().all(|c| seen.insert(c.id.clone())),
             "调用过多或 ID 重复"
         );
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if calls.iter().any(|call| policy.edit_enabled(&call.name)) {
             ensure!(
                 calls.iter().all(|call| policy.edit_enabled(&call.name)),

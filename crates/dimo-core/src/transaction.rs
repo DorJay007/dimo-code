@@ -1,6 +1,11 @@
 mod edit;
 mod history;
+#[cfg(unix)]
 mod target;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as target;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -10,10 +15,11 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use target::{Image, Target};
 use uuid::Uuid;
 
@@ -29,12 +35,30 @@ struct Change {
     #[serde(default)]
     deleted: bool,
     path: String,
+    #[cfg(unix)]
     mode: u32,
+    #[cfg(windows)]
+    mode: Option<String>, // SDDL DACL; new files inherit from the destination directory.
     before: String,
     after: String,
 }
 
 impl Change {
+    fn valid_mode(&self) -> bool {
+        #[cfg(unix)]
+        return self.mode <= 0o777;
+        #[cfg(windows)]
+        return self.mode.is_some() || self.created;
+    }
+
+    fn matches_mode(&self, image: &Image) -> bool {
+        #[cfg(windows)]
+        if self.mode.is_none() {
+            return self.created;
+        }
+        self.mode == image.mode
+    }
+
     fn side(&self, after: bool) -> Option<&str> {
         if after {
             (!self.deleted).then_some(&self.after)
@@ -547,13 +571,19 @@ fn first_changed_line(before: &str, after: &str) -> Option<usize> {
 }
 
 fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    use rustix::fs::{Mode, OFlags, open};
-    let file = File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?);
-    ensure!(file.metadata()?.is_file(), "需要普通文件");
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let file = File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        ensure!(file.metadata()?.is_file(), "需要普通文件");
+        file
+    };
+    #[cfg(windows)]
+    let file = crate::windows_fs::read_file(path)?;
     let mut data = Vec::new();
     file.take((limit + 1) as u64).read_to_end(&mut data)?;
     ensure!(data.len() <= limit, "输入文件过大");
@@ -578,6 +608,28 @@ impl Journal {
 
     fn plan(root: &Path, workspace: String, input: &str) -> Result<Self> {
         let edits: Vec<Step> = serde_json::from_slice(&read_bytes(Path::new(input), 2 * LIMIT)?)?;
+        #[cfg(windows)]
+        let edits = {
+            let mut edits = edits;
+            let normalize = |path: &mut String| {
+                if path.contains('\\') {
+                    *path = path.replace('\\', "/");
+                }
+            };
+            for step in &mut edits {
+                match step {
+                    Step::Edit(edit) => normalize(&mut edit.path),
+                    Step::File(FileOp::Create { path, .. } | FileOp::Delete { path }) => {
+                        normalize(path);
+                    }
+                    Step::File(FileOp::Rename { path, to }) => {
+                        normalize(path);
+                        normalize(to);
+                    }
+                }
+            }
+            edits
+        };
         Self::from_steps(root, workspace, edits)
     }
 
@@ -596,7 +648,10 @@ impl Journal {
                         created: true,
                         deleted: false,
                         path,
+                        #[cfg(unix)]
                         mode: 0o644,
+                        #[cfg(windows)]
+                        mode: None,
                         before: String::new(),
                         after: content,
                     });
@@ -614,7 +669,10 @@ impl Journal {
                             created: true,
                             deleted: false,
                             path: to,
+                            #[cfg(unix)]
                             mode: image.mode,
+                            #[cfg(windows)]
+                            mode: image.mode.clone(),
                             before: String::new(),
                             after: image.text.clone(),
                         });
@@ -705,6 +763,7 @@ impl Journal {
         temp.write_all(&data)?;
         temp.as_file().sync_all()?;
         temp.persist(path)?;
+        #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())
     }
@@ -716,10 +775,12 @@ impl Journal {
         let mut images = Vec::new();
         let mut conflicts = Vec::new();
         for change in &self.changes {
+            #[cfg(unix)]
+            let key = &change.path;
+            #[cfg(windows)]
+            let key = change.path.to_uppercase();
             ensure!(
-                change.side(false) != change.side(true)
-                    && change.mode <= 0o777
-                    && paths.insert(&change.path),
+                change.side(false) != change.side(true) && change.valid_mode() && paths.insert(key),
                 "{} 没有变化或路径重复",
                 change.path
             );
@@ -740,7 +801,7 @@ impl Journal {
             } else {
                 text == expected
             };
-            if !valid || image.as_ref().is_some_and(|live| live.mode != change.mode) {
+            if !valid || image.as_ref().is_some_and(|live| !change.matches_mode(live)) {
                 conflicts.push(change.path.clone());
             }
             images.push(image);
@@ -764,7 +825,7 @@ impl Journal {
             let image = Target::current(root, &change.path)?;
             let text = image.as_ref().map(|live| live.text.as_str());
             ensure!(
-                image.as_ref().is_none_or(|live| live.mode == change.mode)
+                image.as_ref().is_none_or(|live| change.matches_mode(live))
                     && (text == change.side(false) || text == change.side(true)),
                 "恢复时发现外部修改：{}",
                 change.path
@@ -779,7 +840,7 @@ impl Journal {
                     &change.path,
                     image.as_ref(),
                     original,
-                    change.mode,
+                    &change.mode,
                     &mut false,
                 )?;
             }
@@ -819,14 +880,21 @@ impl Journal {
                         self.save(path)?;
                     }
                 }
-                Target::put(
+                let result = Target::put(
                     root,
                     &change.path,
                     image.as_ref(),
                     change.side(forward),
-                    change.mode,
+                    &change.mode,
                     &mut swapped,
-                )
+                );
+                #[cfg(unix)]
+                result?;
+                #[cfg(windows)]
+                if let Some(inherited) = result? {
+                    self.changes[index].mode = Some(inherited);
+                }
+                Ok(())
             })();
             if let Err(error) = result {
                 self.restore(root, path, index + usize::from(swapped))
@@ -873,26 +941,40 @@ fn directory(root: &Path, home: &Path, workspace: &str) -> Result<PathBuf> {
         !ancestor?.starts_with(root),
         "事务存储 DIMO_CODE_HOME 必须位于工作区外"
     );
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(home)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(home)?;
     let home = home.canonicalize()?;
     ensure!(
         !home.starts_with(root),
         "事务存储 DIMO_CODE_HOME 必须位于工作区外"
     );
     let dir = home.join(format!(".transactions-v1-{workspace}"));
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error.into()),
-        _ => {}
+    #[cfg(unix)]
+    {
+        match builder.recursive(false).create(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        let meta = dir.symlink_metadata()?;
+        ensure!(
+            meta.is_dir() && meta.mode() & 0o077 == 0,
+            "事务目录必须是私有目录"
+        );
     }
-    let meta = dir.symlink_metadata()?;
-    ensure!(
-        meta.is_dir() && meta.mode() & 0o077 == 0,
-        "事务目录必须是私有目录"
-    );
+    #[cfg(windows)]
+    crate::windows_fs::create_private_dir(&dir)?;
     Ok(dir)
+}
+
+fn lock_file(dir: &Path) -> Result<File> {
+    #[cfg(unix)]
+    return Ok(File::open(dir)?);
+    #[cfg(windows)]
+    return windows::lock_file(dir);
 }
 
 pub fn execute(
@@ -940,7 +1022,9 @@ fn execute_inner(
         }
     }
     let dir = directory(&root, home, &workspace)?;
-    let lock = File::open(&dir)?;
+    #[cfg(windows)]
+    let _directory = crate::windows_fs::check_private_dir(&dir)?;
+    let lock = lock_file(&dir)?;
     lock.try_lock().context("工作区已有事务执行中")?;
     let _lock_guard = LockGuard(lock);
     let history = history::History::scan(&dir, &workspace)?;

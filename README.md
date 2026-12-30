@@ -221,7 +221,7 @@ dimo-code -C /path/to/repo --provider deepseek -m deepseek-chat --thinking high
 # 4. Start in a specific interaction mode (ask | plan | agent)
 dimo-code --agent-mode plan --allow-project-context
 
-# 5. Scope read/edit access to explicit files with per-turn tool confirmation (macOS / Linux)
+# 5. Scope read/edit access to explicit files with per-turn tool confirmation
 dimo-code --allow-read src/lib.rs --allow-edit src/lib.rs --confirm-tools
 
 # 6. Load project rules, skills catalog, and long-term memory (requires --allow-read)
@@ -304,7 +304,7 @@ All subcommands accept the global flags `-C, --cwd <PATH>` and `--provider <ID>`
 | **`index`** | `dimo-code index refresh`<br>`dimo-code index search "PrefixDiffGuard" --rank hybrid`<br>`dimo-code index graph`<br>`dimo-code index status \| rebuild \| watch \| eval` | Local offline codebase indexing and search without calling any remote model; `--rank` supports `hybrid`, `bm25`, `vector` |
 | **`mcp`** | `dimo-code mcp list`<br>`dimo-code mcp check` | List or health-check pure-Rust stdio MCP servers (merges `cli-config.json` with `.dimo/mcp.json` and `.dimo-code/mcp.json`) |
 | **`skills`** | `dimo-code skills list` | List discovered user (`~/.dimo-code/skills/*/SKILL.md`) and project (`.dimo/skills/*/SKILL.md`, `.dimo-code/skills/*/SKILL.md`) skills |
-| **`txn`** | `dimo-code txn list`<br>`dimo-code txn preview <plan.json>`<br>`dimo-code txn apply <plan.json> --approve <digest>`<br>`dimo-code txn undo <txn-id> \| redo \| recover \| prune [N]` | Offline atomic file transactions: preview plans, approve by digest, undo, redo, recover, and prune history (macOS / Linux) |
+| **`txn`** | `dimo-code txn list`<br>`dimo-code txn preview <plan.json>`<br>`dimo-code txn apply <plan.json> --approve <digest>`<br>`dimo-code txn undo <txn-id> \| redo \| recover \| prune [N]` | Offline file transactions: preview plans, approve by digest, undo, redo, recover, and prune history |
 | **`sessions`** | `dimo-code sessions list`<br>`dimo-code sessions show <session-id>` | List the latest 30 workspace session IDs or print messages from a saved JSONL session |
 | **`config`** | `dimo-code config path`<br>`dimo-code config show` | Print the resolved config file path or redacted configuration summary |
 | **`models`** | `dimo-code models` | List configured providers and model catalogs |
@@ -333,7 +333,7 @@ All subcommands accept the global flags `-C, --cwd <PATH>` and `--provider <ID>`
 | `/status` | — | Inspect mode, permissions, primary/aux models, context budget, and cache metrics |
 | `/memory` | `/记忆` | Inspect session summary checkpoints and project long-term memory (local only, no LLM call) |
 | `/skills` | `/技能` | List discovered project and user `SKILL.md` catalogs |
-| `/txn <preview\|list\|undo\|redo\|recover\|prune>` | — | Preview, approve diffs, or undo local file transactions (macOS / Linux) |
+| `/txn <preview\|list\|undo\|redo\|recover\|prune>` | — | Preview, approve diffs, or undo local file transactions |
 | `/theme [auto\|dark\|light\|ansi]` | `/主题` | Switch terminal theme (opens picker when omitted) |
 | `/copy` | — | Copy the latest assistant reply to clipboard (shortcut: `Ctrl+Y`) |
 | `/mouse` | — | Toggle terminal mouse capture (disable for native terminal text selection; `Alt+M`) |
@@ -430,7 +430,9 @@ Both the interactive TUI (`Shift+Tab` / `/approval`) and headless execution (`di
 | **Tier 3** | `auto` | `◆ Auto Approve` (`替我批准`) | Auto-approves routine workspace tools, edits, and standard shell commands (tests/builds); high-risk shell commands still require confirmation |
 | **Tier 4** | `full` | `▲ Full Access` (`完全访问`) | Auto-approves all operations without interruption (recommended only for isolated environments or controlled pipelines) |
 
-### Atomic Multi-File Transactions & Undo (macOS / Linux)
+On Windows, interactive project access is opt-in. Use `/项目 开启` in a trusted workspace or start with `--allow-project-context`. For just one file, use `/读取 README.md` or `/编辑 README.md`. Windows shell commands run through `cmd.exe` with your account's permissions, not in a workspace sandbox. In Windows `auto` mode, only a small set of simple read-only shell built-ins qualify for automatic approval.
+
+### Multi-File Transactions & Undo
 
 - **Pre-Commit Checks**: Edit proposals validate workspace path boundaries and external modification conflicts; enabling `--strict-syntax` runs Tree-sitter syntax validation before commit and rejects the entire multi-file batch with zero disk writes if any file contains syntax errors.
 - **Transactional Rollback**: Every write records an atomic transaction entry that can be reversed or recovered via `/txn undo` in the TUI or `dimo-code txn undo <txn-id>` / `redo` / `recover` offline.

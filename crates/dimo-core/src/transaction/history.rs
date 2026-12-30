@@ -2,7 +2,9 @@ use super::{Journal, LIMIT, State, digest};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::{fs, path::Path};
 use uuid::Uuid;
 
 const MAX_ENTRIES: usize = 30;
@@ -42,7 +44,15 @@ impl History {
         for item in fs::read_dir(dir)? {
             let item = item?;
             let path = item.path();
-            if path.extension().is_none_or(|extension| extension != "txn") {
+            let Some(extension) = path.extension() else {
+                continue;
+            };
+            #[cfg(windows)]
+            ensure!(
+                !extension.as_encoded_bytes().eq_ignore_ascii_case(b"txn") || extension == "txn",
+                "无效事务文件名"
+            );
+            if extension != "txn" {
                 continue;
             }
             let id = path
@@ -51,9 +61,11 @@ impl History {
                 .context("无效事务文件名")?;
             let meta = item.metadata()?;
             ensure!(
-                meta.is_file() && meta.nlink() == 1 && Uuid::parse_str(id)?.to_string() == id,
+                meta.is_file() && Uuid::parse_str(id)?.to_string() == id,
                 "无效事务记录"
             );
+            #[cfg(unix)]
+            ensure!(meta.nlink() == 1, "无效事务记录");
             let (journal, version) =
                 Journal::verified(&path).with_context(|| format!("事务 {id} 损坏"))?;
             ensure!(journal.workspace == workspace, "事务与工作区不匹配");
@@ -65,10 +77,15 @@ impl History {
                 files: journal.changes.len(),
                 bytes: size,
                 reserved_bytes: size + journal.state.headroom(),
+                #[cfg(unix)]
                 modified_ns: meta
                     .mtime()
                     .saturating_mul(1_000_000_000)
                     .saturating_add(meta.mtime_nsec()),
+                #[cfg(windows)]
+                modified_ns: i64::try_from(
+                    meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+                )?,
                 version,
             });
         }
@@ -148,6 +165,7 @@ impl History {
             fs::remove_file(path)
                 .with_context(|| format!("清理 {} 失败；请用 txn list 复核剩余记录", entry.id))?;
         }
+        #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
         Ok(json!({"removed":removed.len(), "kept":keep, "freedBytes":freed}))
     }

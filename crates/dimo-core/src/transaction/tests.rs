@@ -234,7 +234,9 @@ pub(super) fn pause_after_exchange() {
 
 #[test]
 fn killed_writer_recovers_after_restart() -> Result<()> {
-    use std::{os::unix::process::ExitStatusExt, process::Command, time::Instant};
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    use std::{process::Command, time::Instant};
     if let Some(home) = std::env::var_os("DIMO_TXN_TEST_CHILD_HOME") {
         let base = PathBuf::from(home);
         let root = base.join("project");
@@ -287,7 +289,11 @@ fn killed_writer_recovers_after_restart() -> Result<()> {
             std::thread::sleep(Duration::from_millis(5));
         }
         child.kill()?;
-        assert_eq!(child.wait()?.signal(), Some(9));
+        let status = child.wait()?;
+        #[cfg(unix)]
+        assert_eq!(status.signal(), Some(9));
+        #[cfg(windows)]
+        assert!(!status.success());
         assert_eq!(fs::read_to_string(root.join("first"))?, changed);
         assert_eq!(fs::read_to_string(root.join("second"))?, original);
         let list = run("list", None, None)?;
@@ -372,6 +378,74 @@ fn concurrent_change_rolls_back_only_exchanged_files() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_replacement_preserves_streams_and_rejects_new_file_identity() -> Result<()> {
+    let (base, root, _, _) = fixture()?;
+    let plan = base.path().join("edits.json");
+    let first = root.join("first");
+    let stream = root.join("first:metadata");
+    let run = |action: &str, input: Option<&str>, approval: Option<&str>| {
+        execute(&root, base.path(), action, input, approval)
+    };
+    let preview = run("preview", plan.to_str(), None)?;
+    fs::rename(&first, root.join("original"))?;
+    fs::write(&first, "old")?;
+    assert!(run("apply", plan.to_str(), preview["approval"].as_str()).is_err());
+    assert_eq!(fs::read_to_string(&first)?, "old");
+    fs::write(&stream, "external metadata")?;
+    let preview = run("preview", plan.to_str(), None)?;
+    let receipt = run("apply", plan.to_str(), preview["approval"].as_str())?;
+    assert_eq!(fs::read_to_string(&first)?, "new");
+    assert_eq!(fs::read_to_string(&stream)?, "external metadata");
+    let id = receipt["id"].as_str();
+    let undo = run("undo", id, None)?;
+    run("undo", id, undo["approval"].as_str())?;
+    assert_eq!(fs::read_to_string(&first)?, "old");
+    assert_eq!(fs::read_to_string(stream)?, "external metadata");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_conflicting_create_never_overwrites_and_rolls_back() -> Result<()> {
+    let (base, root, path, original) = fixture()?;
+    let plan = base.path().join("edits.json");
+    fs::write(&plan, json!([
+        {"path":"first", "old_str":"old", "new_str":"new"},
+        {"op":"create_file", "path":"second", "content":"new"}
+    ]).to_string())?;
+    fs::remove_file(root.join("second"))?;
+    let mut journal = Journal::plan(&root, original.workspace, plan.to_str().unwrap())?;
+    let images = journal.inspect(&root, false)?;
+    fs::write(root.join("second"), "external")?;
+    assert!(journal.commit(&root, &path, &images, true).is_err());
+    assert_eq!(fs::read_to_string(root.join("first"))?, "old");
+    assert_eq!(fs::read_to_string(root.join("second"))?, "external");
+    assert_eq!(Journal::load(&path)?.state, State::Undone);
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_linked_history_and_case_aliases() -> Result<()> {
+    let (base, root, path, journal) = fixture()?;
+    journal.save(&path)?;
+    let alias = base.path().join("journal-link");
+    fs::hard_link(&path, &alias)?;
+    assert!(execute(&root, base.path(), "list", None, None).is_err());
+    fs::remove_file(alias)?;
+    let plan = base.path().join("edits.json");
+    fs::write(&plan, json!([
+        {"op":"create_file", "path":r"sub\new.txt", "content":"a"},
+        {"op":"create_file", "path":"sub/NEW.txt", "content":"b"}
+    ]).to_string())?;
+    assert!(execute(&root, base.path(), "preview", plan.to_str(), None).is_err());
+    assert!(!root.join("sub").exists());
+    Ok(())
+}
+
 #[test]
 fn damaged_journal_blocks_writes_and_keeps_workspace_intact() -> Result<()> {
     let (base, root, path, journal) = fixture()?;
@@ -434,7 +508,7 @@ fn anchors_validate_original_and_preserve_line_endings() -> Result<()> {
 #[test]
 fn lock_and_conflicting_recovery_fail_closed() -> Result<()> {
     let (base, root, path, mut journal) = fixture()?;
-    let lock = File::open(path.parent().unwrap())?;
+    let lock = lock_file(path.parent().unwrap())?;
     lock.try_lock()?;
     assert!(execute(&root, base.path(), "list", None, None).is_err());
     drop(lock);

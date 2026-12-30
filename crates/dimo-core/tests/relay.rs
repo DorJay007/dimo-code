@@ -136,7 +136,7 @@ async fn relay(replies: Vec<(u16, &str)>, config: Value) -> Run {
             &provider,
             turn,
             |event| {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if let runtime::Event::Proposal(proposal) = event {
                     proposals += 1;
                     let preview = proposal.preview(home.path())?;
@@ -182,7 +182,7 @@ async fn responses_cache_creation_is_not_a_read_or_extra_input() {
     )));
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn long_document_tool_roundtrip_stage_and_disconnect() {
     let call = |id: &str, name: &str, args: Value| {
@@ -454,7 +454,7 @@ fn ordinary_arguments_count_utf8_bytes() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn spawn_raw_mock_responses(
     replies: Vec<String>,
 ) -> (
@@ -505,7 +505,7 @@ fn spawn_raw_mock_responses(
     (address, server)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn assert_strict_append_only_prefix(raw_requests: &[Vec<u8>]) {
     assert!(raw_requests.len() >= 4, "expected at least 4 rounds");
     let parsed: Vec<Value> = raw_requests
@@ -549,7 +549,7 @@ fn assert_strict_append_only_prefix(raw_requests: &[Vec<u8>]) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn multi_turn_read_edit_loop_keeps_byte_exact_append_only_prefix() {
     use dimo_core::tools::ProposalDecision;
@@ -700,7 +700,7 @@ async fn multi_turn_read_edit_loop_keeps_byte_exact_append_only_prefix() {
     assert_ne!(key1, key2);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn edit_failure_diagnostics_convergence_and_post_edit_syntax_hook() {
     use dimo_core::tools::ProposalDecision;
@@ -847,7 +847,7 @@ async fn edit_failure_diagnostics_convergence_and_post_edit_syntax_hook() {
     assert!(res4["syntaxDiagnostics"].is_null());
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn watermark_batch_compaction_preserves_prefix_stability_and_working_memory() {
     use dimo_core::tools::ProposalDecision;
@@ -1004,7 +1004,7 @@ async fn watermark_batch_compaction_preserves_prefix_stability_and_working_memor
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn loop_guard_dedups_unchanged_reads_allows_post_edit_reads_and_breaks_failing_shell_loops() {
     use dimo_core::{runtime::ExtendedDiagnostic, tools::ProposalDecision};
@@ -1051,9 +1051,9 @@ async fn loop_guard_dedups_unchanged_reads_allows_post_edit_reads_and_breaks_fai
             json!({"changes": [{"path": "big.rs", "old_str": "pub fn marker() -> i32 { 1 }", "new_str": "pub fn marker() -> i32 { 999 }"}]}),
         ),
         call("r3", "read", json!({"path": "big.rs"})),
-        call("sh1", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
-        call("sh2", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
-        call("sh3", "run_shell", json!({"command": "echo boom >&2; exit 1"})),
+        call("sh1", "run_shell", json!({"command": "exit 1"})),
+        call("sh2", "run_shell", json!({"command": "exit 1"})),
+        call("sh3", "run_shell", json!({"command": "exit 1"})),
         COMPLETE.to_owned(),
     ];
 
@@ -1145,7 +1145,7 @@ async fn loop_guard_dedups_unchanged_reads_allows_post_edit_reads_and_breaks_fai
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn ace_incremental_sync_after_edit_and_byte_deterministic_repo_map() {
     use dimo_core::tools::ProposalDecision;
@@ -1320,7 +1320,7 @@ async fn ace_incremental_sync_after_edit_and_byte_deterministic_repo_map() {
     assert_eq!(map_after, map_fresh, "repo_map must be 100% byte-deterministic across fresh index builds");
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn parallel_readonly_subagents_preserve_order_isolate_cache_keys_and_deny_writes() {
     use dimo_core::runtime::{ExtendedDiagnostic, ModelRouter, SubagentConfig};
@@ -1585,7 +1585,7 @@ async fn parallel_readonly_subagents_preserve_order_isolate_cache_keys_and_deny_
     assert!(evs.iter().any(|e| e == "end:sub-bad:denied"));
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn workflow_plan_execute_verify_loop_with_rtk_and_session_resume() {
     use dimo_core::{
@@ -1673,7 +1673,11 @@ async fn workflow_plan_execute_verify_loop_with_rtk_and_session_resume() {
     policy.enable_workflow(
         None,
         Some(VerifyConfig::new(
-            "python3 -c 'import app; assert app.answer() == 42, f\"got {app.answer()}\"'",
+            if cfg!(windows) {
+                r#"python -c "import app; assert app.answer() == 42, f'got {app.answer()}'""#
+            } else {
+                "python3 -c 'import app; assert app.answer() == 42, f\"got {app.answer()}\"'"
+            },
             2,
             Duration::from_secs(10),
         )),
@@ -1737,7 +1741,7 @@ async fn workflow_plan_execute_verify_loop_with_rtk_and_session_resume() {
     assert_eq!(restored, wf);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn dual_model_router_budget_guardrail_and_multi_file_ace_batch_refresh() {
     use dimo_core::{
@@ -1987,7 +1991,7 @@ async fn mcp_stdio_multi_turn_calls_keep_append_only_prefix_and_enforce_readonly
     servers.insert(
         "ro".into(),
         McpServerConfig {
-            command: "python3".into(),
+            command: if cfg!(windows) { "python" } else { "python3" }.into(),
             args: vec![script.to_string_lossy().into_owned()],
             read_only: true,
             allowed_tools: vec!["ping".into()],
@@ -1998,7 +2002,7 @@ async fn mcp_stdio_multi_turn_calls_keep_append_only_prefix_and_enforce_readonly
     servers.insert(
         "rw".into(),
         McpServerConfig {
-            command: "python3".into(),
+            command: if cfg!(windows) { "python" } else { "python3" }.into(),
             args: vec![script.to_string_lossy().into_owned()],
             read_only: false,
             allowed_tools: vec!["write_note".into()],
@@ -2606,7 +2610,7 @@ async fn stage1_ast_skeleton_masking_golden_zone_soft_cap_and_lossless_read_obse
     assert!(slice["text"].as_str().unwrap().contains("State"));
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn causal_failure_spans_constraint_ledger_ground_truth_and_frozen_tools_across_phases() {
     use dimo_core::{
@@ -3207,7 +3211,7 @@ async fn persistent_transport_and_gateway_failures_exhaust_retries_cleanly() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn resume_project_and_shell_session_recovers_smoothly_and_keeps_allow_read_fail_closed() {
     let root = tempfile::tempdir().unwrap();
@@ -3481,7 +3485,7 @@ async fn resume_project_and_shell_session_recovers_smoothly_and_keeps_allow_read
     history.clear();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn compaction_drops_to_low_watermark_reports_real_savings_and_suppresses_rebuild_cache_cliff() {
     use dimo_core::runtime::ExtendedDiagnostic;
@@ -3645,7 +3649,7 @@ async fn compaction_drops_to_low_watermark_reports_real_savings_and_suppresses_r
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn saved_checkpoint_is_never_bypassed_after_budget_calibration_jitter_and_zero_cache_write_is_none() {
     use dimo_core::runtime::{ExtendedDiagnostic, ObservationStore};
@@ -3818,7 +3822,7 @@ async fn saved_checkpoint_is_never_bypassed_after_budget_calibration_jitter_and_
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn sse(events: &[Value]) -> String {
     let mut out = String::new();
     for ev in events {
@@ -3829,7 +3833,7 @@ fn sse(events: &[Value]) -> String {
     out
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
     let mut reader = BufReader::new(stream);
     let mut size = 0usize;
@@ -3848,7 +3852,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
     body
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test(flavor = "current_thread")]
 async fn external_workspace_change_preserves_append_only_prefix_dedups_notice_and_blocks_stale_edit()
 {
@@ -4105,7 +4109,7 @@ async fn external_workspace_change_preserves_append_only_prefix_dedups_notice_an
     assert_eq!(final_msgs.last().unwrap()["content"], json!("done safely"));
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test(flavor = "current_thread")]
 async fn ask_mode_stale_anchor_self_corrects_after_workspace_change_and_distilled_read() {
     use dimo_core::runtime::{IngressConfig, ObservationStore};
@@ -4299,7 +4303,7 @@ async fn ask_mode_stale_anchor_self_corrects_after_workspace_change_and_distille
     policy.revoke();
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test(flavor = "current_thread")]
 async fn loop_guard_breaks_anchor_deadlock_after_distillation_shell_bypass_and_allows_valid_dedup() {
     use dimo_core::runtime::{ExtendedDiagnostic, IngressConfig, ObservationStore};
@@ -4390,7 +4394,11 @@ async fn loop_guard_breaks_anchor_deadlock_after_distillation_shell_bypass_and_a
                     call_sse(
                         "sh_sed",
                         "run_shell",
-                        json!({"command": "sed -n '75,90p' src/viewer_client.rs"}),
+                        json!({"command": if cfg!(windows) {
+                            r"type src\viewer_client.rs"
+                        } else {
+                            "sed -n '75,90p' src/viewer_client.rs"
+                        }}),
                         2900,
                         2300,
                     )
@@ -4599,7 +4607,7 @@ async fn loop_guard_breaks_anchor_deadlock_after_distillation_shell_bypass_and_a
     policy.revoke();
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test(flavor = "current_thread")]
 async fn stage1_masked_read_followed_by_stale_anchor_rereads_anchors_and_read_observation_syncs_disk() {
     use dimo_core::runtime::{ExtendedDiagnostic, IngressConfig, ObservationStore};
@@ -4856,7 +4864,7 @@ async fn stage1_masked_read_followed_by_stale_anchor_rereads_anchors_and_read_ob
     policy.revoke();
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test(flavor = "current_thread")]
 async fn edit_failure_missing_hash_snippet_enables_single_shot_retry_without_reread() {
     use dimo_core::runtime::{IngressConfig, ObservationStore};

@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
+mod support;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -108,7 +109,7 @@ fn sse_done(text: &str, input_tokens: u64, cached_tokens: u64, output_tokens: u6
     (200, format!("data: {delta}\n\ndata: {completed}\n\n"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn exec_json_ephemeral_runs_multi_turn_edit_loop_with_byte_exact_prefix() {
     let workspace = tempfile::tempdir().unwrap();
@@ -139,8 +140,7 @@ fn exec_json_ephemeral_runs_multi_turn_edit_loop_with_byte_exact_prefix() {
     ]);
 
     let started = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let output = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -264,7 +264,7 @@ fn exec_json_ephemeral_runs_multi_turn_edit_loop_with_byte_exact_prefix() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn exec_reads_stdin_dash_tracks_cache_cliff_and_classifies_errors() {
     let workspace = tempfile::tempdir().unwrap();
@@ -276,8 +276,7 @@ fn exec_reads_stdin_dash_tracks_cache_cliff_and_classifies_errors() {
         sse_tool_call("r1", "read", json!({"path": "a.txt"}), 1500, 1200, 10),
         sse_done("All set", 1800, 0, 10),
     ]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let mut child = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -326,8 +325,7 @@ fn exec_reads_stdin_dash_tracks_cache_cliff_and_classifies_errors() {
         401,
         r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#.to_owned(),
     )]);
-    let err_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let err_out = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -351,7 +349,7 @@ fn exec_reads_stdin_dash_tracks_cache_cliff_and_classifies_errors() {
     assert_eq!(last["code"], "invalid_api_key");
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn exec_permission_mode_ask_rejects_edits_without_modifying_disk() {
     let workspace = tempfile::tempdir().unwrap();
@@ -368,8 +366,7 @@ fn exec_permission_mode_ask_rejects_edits_without_modifying_disk() {
         20,
     )]);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let output = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -404,7 +401,7 @@ fn exec_permission_mode_ask_rejects_edits_without_modifying_disk() {
     assert_eq!(events.last().unwrap()["appliedEdits"], 0);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn exec_emits_budget_exceeded_role_usage_and_persists_workflow_checkpoint() {
     let workspace = tempfile::tempdir().unwrap();
@@ -422,8 +419,7 @@ fn exec_emits_budget_exceeded_role_usage_and_persists_workflow_checkpoint() {
         200,
     )]);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let output = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -486,8 +482,7 @@ fn exec_image_attachment_e2e_and_fail_closed_validation() {
     std::fs::write(workspace.path().join("note.txt"), "hello\n").unwrap();
 
     // 1. Corrupt image fails closed before hitting the model!
-    let bad_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let bad_out = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -505,8 +500,7 @@ fn exec_image_attachment_e2e_and_fail_closed_validation() {
         sse_tool_call("r1", "read", json!({"path": "note.txt"}), 1500, 0, 20),
         sse_done("Saw PNG and note.txt.", 1700, 1496, 15),
     ]);
-    let output = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let output = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("DIMO_CODE_API_KEY", "mock-key")
@@ -598,7 +592,7 @@ for line in sys.stdin:
         json!({
             "mcpServers": {
                 "demo": {
-                    "command": "python3",
+                    "command": if cfg!(windows) { "python" } else { "python3" },
                     "args": [mock_py.to_string_lossy()],
                     "readOnly": true,
                     "timeoutMs": 5000
@@ -610,8 +604,7 @@ for line in sys.stdin:
     .unwrap();
 
     // 1. dimo-code skills list
-    let skills_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let skills_out = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .args(["skills", "list"])
@@ -623,8 +616,7 @@ for line in sys.stdin:
     assert_eq!(skills_json[0]["scope"], "project");
 
     // 2. dimo-code mcp list
-    let list_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let list_out = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .args(["mcp", "list"])
@@ -636,8 +628,7 @@ for line in sys.stdin:
     assert_eq!(list_json[0]["readOnly"], true);
 
     // 3. dimo-code mcp check
-    let check_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let check_out = support::cli()
         .current_dir(workspace.path())
         .env("DIMO_CODE_HOME", home.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -660,8 +651,7 @@ for line in sys.stdin:
         sse_tool_call("mc1", "mcp__demo__echo", json!({"msg": "ping"}), 1400, 0, 20),
         sse_done("MCP replied!", 1600, 1396, 15),
     ]);
-    let exec_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let exec_out = support::cli()
         .current_dir(workspace.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DIMO_CODE_HOME", home.path())
@@ -693,8 +683,7 @@ for line in sys.stdin:
 
     // 5. --no-mcp completely skips MCP connection & registration!
     let (url2, server2) = spawn_mock_responses(vec![sse_done("no mcp", 800, 0, 10)]);
-    let no_mcp_out = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let no_mcp_out = support::cli()
         .current_dir(workspace.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DIMO_CODE_HOME", home.path())
@@ -745,7 +734,7 @@ for line in sys.stdin:
         json!({
             "mcpServers": {
                 "big": {
-                    "command": "python3",
+                    "command": if cfg!(windows) { "python" } else { "python3" },
                     "args": [mock_py.to_string_lossy()],
                     "readOnly": true,
                     "timeoutMs": 5000
@@ -779,8 +768,7 @@ for line in sys.stdin:
     ]);
 
     let handoff_file = workspace.path().join("milestone.handoff.json");
-    let out1 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let out1 = support::cli()
         .current_dir(workspace.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DIMO_CODE_HOME", home.path())
@@ -842,8 +830,7 @@ for line in sys.stdin:
 
     // Phase 2: Resume from --handoff-in into a brand-new context window with a fresh cache key!
     let (url2, server2) = spawn_mock_responses(vec![sse_done("Phase 2 resumed cleanly.", 900, 0, 12)]);
-    let out2 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let out2 = support::cli()
         .current_dir(workspace.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DIMO_CODE_HOME", home.path())
@@ -881,7 +868,7 @@ for line in sys.stdin:
     assert!(req2_str.contains("Analyze dump"));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn exec_resumes_disk_session_with_legacy_shell_uuid_and_preserves_cache_prefix() {
     let workspace = tempfile::tempdir().unwrap();
@@ -893,8 +880,7 @@ fn exec_resumes_disk_session_with_legacy_shell_uuid_and_preserves_cache_prefix()
         sse_tool_call("c_sh", "run_shell", json!({"command": "echo ok"}), 500, 350, 20),
         sse_done("Initial inspection complete.", 600, 480, 15),
     ]);
-    let out1 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let out1 = support::cli()
         .current_dir(workspace.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DIMO_CODE_HOME", home.path())
@@ -958,8 +944,7 @@ fn exec_resumes_disk_session_with_legacy_shell_uuid_and_preserves_cache_prefix()
     // Turn 2: Resume disk session in full access mode without mutating workspace files.
     let (url2, server2) =
         spawn_mock_responses(vec![sse_done("Optimization plan ready.", 700, 620, 20)]);
-    let out2 = Command::new(env!("CARGO_BIN_EXE_dimo-code"))
-        .env_clear()
+    let out2 = support::cli()
         .current_dir(workspace.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("DIMO_CODE_HOME", home.path())

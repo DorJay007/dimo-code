@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver},
@@ -170,7 +170,7 @@ pub fn load_mcp_configs(
 }
 
 struct McpClient {
-    child: Child,
+    child: crate::process_group::ProcessGroup,
     stdin: Option<ChildStdin>,
     lines: Receiver<std::io::Result<String>>,
     next_id: u64,
@@ -184,7 +184,6 @@ impl McpClient {
             "MCP 服务器缺少 command 配置"
         );
         let mut cmd = Command::new(&config.command);
-        crate::process_group::configure_process_group(&mut cmd);
         cmd.args(&config.args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -193,11 +192,10 @@ impl McpClient {
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
-        let mut child = cmd
-            .spawn()
+        let mut child = crate::process_group::ProcessGroup::spawn(cmd)
             .with_context(|| format!("启动 MCP 进程失败：{}", config.command))?;
-        let stdin = child.stdin.take().context("无法获取 MCP stdin")?;
-        let stdout = child.stdout.take().context("无法获取 MCP stdout")?;
+        let stdin = child.take_stdin().context("无法获取 MCP stdin")?;
+        let stdout = child.take_stdout().context("无法获取 MCP stdout")?;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("dimo-mcp-reader".into())
@@ -363,29 +361,18 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        let pgid = self.child.id();
         // Close stdin first so compliant stdio MCP servers exit gracefully on EOF
         // (essential on macOS where PR_SET_PDEATHSIG is unavailable).
         let _ = self.stdin.take();
         let eof_deadline = Instant::now() + Duration::from_millis(100);
         while Instant::now() < eof_deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    // Direct child exited on stdin EOF; still sweep any lingering grandchildren.
-                    crate::process_group::reap_lingering_process_group(
-                        pgid,
-                        Duration::from_millis(150),
-                    );
-                    return;
-                }
+            match self.child.try_wait(Duration::from_millis(150)) {
+                Ok(Some(_)) => return,
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 Err(_) => break,
             }
         }
-        let _ = crate::process_group::terminate_child_process_group(
-            &mut self.child,
-            crate::process_group::DEFAULT_GRACE_PERIOD,
-        );
+        let _ = self.child.terminate(crate::process_group::DEFAULT_GRACE_PERIOD);
     }
 }
 
@@ -630,12 +617,13 @@ for line in sys.stdin:
         let dir = tempfile::tempdir()?;
         let script = dir.path().join("mock_mcp.py");
         fs::write(&script, MOCK_MCP_PY)?;
+        let python = if cfg!(windows) { "python" } else { "python3" };
 
         let mut servers = BTreeMap::new();
         servers.insert(
             "ro".into(),
             McpServerConfig {
-                command: "python3".into(),
+                command: python.into(),
                 args: vec![script.to_string_lossy().into_owned()],
                 env: BTreeMap::new(),
                 timeout_ms: Some(400),
@@ -647,7 +635,7 @@ for line in sys.stdin:
         servers.insert(
             "rw".into(),
             McpServerConfig {
-                command: "python3".into(),
+                command: python.into(),
                 args: vec![script.to_string_lossy().into_owned()],
                 env: BTreeMap::new(),
                 timeout_ms: Some(400),

@@ -80,7 +80,7 @@ impl Picker {
 
     pub(super) fn mode(current: &str) -> Self {
         let entries = [
-            ("agent", "智能体模式", "自动读取/检索项目，修改前展示 Diff 审批"),
+            ("agent", "智能体模式", "读取与编辑已授权文件，按权限审批"),
             ("plan", "计划模式", "只读分析代码并输出计划，不提议写入"),
             ("ask", "问答模式", "只读问答，不提议写入"),
         ];
@@ -165,7 +165,7 @@ impl Picker {
                 PickerKind::ReadFile
             },
             title: if edit {
-                " 选择授权编辑文件（写入前仍需审批） ".to_owned()
+                " 选择授权编辑文件（按当前权限审批） ".to_owned()
             } else {
                 " 选择授权只读文件 ".to_owned()
             },
@@ -195,7 +195,7 @@ impl Picker {
             .collect();
         Self {
             kind: PickerKind::FileMention,
-            title: " @引用工作区文件 · 模糊筛选 ".to_owned(),
+            title: " @引用工作区文件 · 选择即授权读取 ".to_owned(),
             items,
             query: initial_query.to_owned(),
             selected: 0,
@@ -206,6 +206,8 @@ impl Picker {
 
     pub(super) fn filtered(&self) -> Vec<&PickerItem> {
         let q = self.query.trim().to_ascii_lowercase();
+        #[cfg(windows)]
+        let q = if q.contains('\\') { q.replace('\\', "/") } else { q };
         if q.is_empty() {
             return self.items.iter().collect();
         }
@@ -317,7 +319,7 @@ impl Picker {
             format!("{} [筛选: {} · {} 项] ", self.title, self.query, list.len())
         };
         let bottom_hint = if self.kind == PickerKind::FileMention {
-            " ↑↓/鼠标选择 · Tab/Enter 插入 @路径 · 直接键入模糊筛选 · Esc 关闭 "
+            " Tab/Enter 或点击授权读取 · 只插入 @路径，不附加内容 · Esc 取消 "
         } else {
             " ↑↓/鼠标选择 · Enter 确认 · 输入关键字筛选 · Esc 关闭 "
         };

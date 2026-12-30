@@ -348,7 +348,7 @@ impl Policy {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::tools::Mode;
@@ -397,6 +397,45 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shell_must_be_approved_alone_before_dispatch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for mode in [Mode::Ask, Mode::Plan, Mode::Agent] {
+            let mut policy = Policy::capture(mode, root.path(), &[])?;
+            policy.require_approval(|calls, decision| {
+                assert_eq!(calls.len(), 1);
+                decision.send(calls[0].id == "allowed").unwrap();
+                Ok(())
+            });
+            if !matches!(mode, Mode::Agent) {
+                assert!(policy.enable_shell().is_err());
+                continue;
+            }
+            policy.enable_shell()?;
+            let timeout = Duration::from_secs(5);
+            let denied = Call::parse("denied", "run_shell", r#"{"command":"echo no>marker"}"#)?;
+            let allowed = Call::parse("allowed", "run_shell", r#"{"command":"echo yes>marker"}"#)?;
+            for calls in [vec![denied.clone()], vec![allowed.clone(), denied]] {
+                assert!(
+                    policy
+                        .schedule_reads(&calls, 4096, timeout, |_, _| panic!("unauthorized dispatch"))
+                        .await
+                        .is_err()
+                );
+                assert!(!root.path().join("marker").exists());
+            }
+            policy
+                .schedule_reads(&[allowed], 4096, timeout, |_, _| Ok(()))
+                .await?;
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("marker"))?.trim(),
+                "yes"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn revoke_while_awaiting_approval_stops_batch() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -420,7 +459,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[tokio::test(flavor = "current_thread")]
     async fn agent_can_propose_only_current_project_reads() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -524,7 +563,7 @@ mod tests {
         assert_eq!(repeat_view.as_ref(), history.as_slice());
 
         // Fail-closed write safety: stale edit against old content MUST still be rejected!
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             let stale_edit = json!({
                 "changes": [{"path": "guide.md", "old_str": "old-marker", "new_str": "bad"}]
@@ -682,7 +721,10 @@ mod tests {
         for path in ["ignored.md", ".hidden.md", "secret.md", "other.rs"] {
             std::fs::write(root.join(path), "not included")?;
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink("other.rs", root.join("link.md"))?;
+        #[cfg(windows)]
+        std::fs::hard_link(root.join("other.rs"), root.join("link.md"))?;
         let mut policy = Policy::capture(Mode::Agent, root, &[])?;
         policy.configure_retrieval(true, true, storage.path())?;
         let list = [Call::parse("list", "list_files", r#"{"suffix":".md"}"#)?];

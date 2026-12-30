@@ -18,8 +18,12 @@ env:
 
 jobs:
   test:
-    name: Rust Workspace Tests
-    runs-on: ubuntu-latest
+    name: Rust Workspace Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

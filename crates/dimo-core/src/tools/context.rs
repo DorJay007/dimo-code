@@ -63,6 +63,10 @@ impl Policy {
             let Some(path) = entry.path().strip_prefix(&self.root)?.to_str() else {
                 continue;
             };
+            #[cfg(windows)]
+            let normalized = path.replace('\\', "/");
+            #[cfg(windows)]
+            let path = normalized.as_str();
             let parts = path.split('/').collect::<Vec<_>>();
             if !matches!(
                 parts.as_slice(),
@@ -232,7 +236,7 @@ impl Policy {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[tokio::test]
 async fn rules_are_on_demand() -> Result<()> {
     let root = tempfile::tempdir()?;
