@@ -42,7 +42,7 @@ rustix = {version="1", features=["fs", "process"]}
 similar = "2.7"
 
 [target.'cfg(windows)'.dependencies]
-process-wrap = { version = "11.1", features = ["std"] }
+process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags", "job-object", "kill-on-drop"] }
 winapi-util = "0.1.11"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 windows-permissions = "0.2.4"

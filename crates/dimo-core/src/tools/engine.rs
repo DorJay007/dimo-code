@@ -296,6 +296,15 @@ fn windows_index_paths_exclusions_and_cache() -> Result<()> {
     fs::write(root.join("源码/lib.rs"), source)?;
     let stop = AtomicBool::new(false);
     let mut engine = Engine::open(root, &home, false, &stop, true)?;
+    assert_eq!(
+        store::join_relative(&engine.ws.root, "源码/lib.rs"),
+        root.join("源码/lib.rs").canonicalize()?
+    );
+    let dir = home.join(format!(
+        ".local-index-v1-{}",
+        store::identity(&engine.ws.root)
+    ));
+    crate::windows_fs::check_private_dir(&dir)?;
     let listed = engine.request("list_files", json!({}), 4096)?;
     assert_eq!(listed["files"], json!(["源码/lib.rs"]));
     let call = Call::parse("one", "read_file", r#"{"path":"源码\\lib.rs"}"#)?;
@@ -316,6 +325,10 @@ fn windows_index_paths_exclusions_and_cache() -> Result<()> {
     fs::write(root.join(".dimoignore"), "源码/\n")?;
     warm.refresh(&stop)?;
     assert!(warm.ws.texts.is_empty());
+    drop(warm);
+    fs::remove_dir_all(&dir)?;
+    fs::create_dir(&dir)?;
+    assert!(Engine::open(root, &home, false, &stop, true).is_err());
     Ok(())
 }
 
@@ -867,7 +880,9 @@ impl Worker {
                                         &mut *dirty.lock().unwrap_or_else(|e| e.into_inner()),
                                     );
                                     pending.paths.extend(
-                                        job.modified.iter().map(|rel| engine.ws.root.join(rel)),
+                                        job.modified
+                                            .iter()
+                                            .map(|rel| store::join_relative(&engine.ws.root, rel)),
                                     );
                                     pool.install(|| pending.flush(&mut engine, &stop, false))
                                 } else if shared {
@@ -1269,7 +1284,10 @@ pub fn offline(root: &Path, home: &Path, action: &str, q: &str, mode: &str) -> R
 fn evaluate(e: &Engine, file: &str) -> Result<Value> {
     let f = std::fs::canonicalize(file)?;
     ensure!(
-        !e.ws.texts.keys().any(|p| e.ws.root.join(p) == f),
+        !e.ws
+            .texts
+            .keys()
+            .any(|p| store::join_relative(&e.ws.root, p) == f),
         "请将评测集移出索引范围"
     );
     let cases: Vec<(String, String)> = serde_json::from_slice(&std::fs::read(f)?)?;

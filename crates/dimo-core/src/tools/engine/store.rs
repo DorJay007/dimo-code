@@ -34,7 +34,7 @@ pub struct Workspace {
     #[cfg(windows)]
     _root_dir: fs::File,
     #[cfg(windows)]
-    _cache_parent: crate::windows_fs::Parent,
+    _cache_handles: (fs::File, fs::File),
     stamps: BTreeMap<PathBuf, Stamp>,
     refs: HashMap<Key, usize>,
     bytes: usize,
@@ -116,6 +116,13 @@ fn stamp(path: &Path) -> Option<Stamp> {
         identity,
         directory: metadata.is_dir(),
     })
+}
+
+// Verbatim Windows roots need native separators for watcher and stamp keys.
+pub(super) fn join_relative(root: &Path, rel: &str) -> PathBuf {
+    let mut path = root.to_owned();
+    path.extend(rel.split('/'));
+    path
 }
 
 fn relative(root: &Path, absolute: &Path) -> Result<String> {
@@ -319,22 +326,14 @@ impl Workspace {
         ensure!(root.parent().is_some(), "不允许索引系统根目录");
         let name = format!(".local-index-v1-{}", identity(&root));
         #[cfg(windows)]
-        let cache_parent = {
+        let (dir, cache_dir) = {
             fs::create_dir_all(home)?;
-            let _home = crate::windows_fs::open_dir(home)?;
-            crate::windows_fs::lock_parent(
-                home,
-                &format!("{name}/index-v2.bin"),
-                true,
-                &mut Vec::new(),
-            )?
+            let home_handle = crate::windows_fs::open_dir(home)?;
+            let dir = home.canonicalize()?.join(name);
+            crate::windows_fs::create_private_dir(&dir)?;
+            let handle = crate::windows_fs::check_private_dir(&dir)?;
+            (dir, (home_handle, handle))
         };
-        #[cfg(windows)]
-        let dir = cache_parent
-            .path()
-            .parent()
-            .context("索引目录无效")?
-            .to_owned();
         #[cfg(not(windows))]
         let dir = home.join(name);
         #[cfg(unix)]
@@ -361,7 +360,7 @@ impl Workspace {
             #[cfg(windows)]
             _root_dir: root_dir,
             #[cfg(windows)]
-            _cache_parent: cache_parent,
+            _cache_handles: cache_dir,
             stamps: Default::default(),
             refs: Default::default(),
             bytes: 0,
@@ -528,7 +527,7 @@ impl Workspace {
             let data = batch
                 .par_iter()
                 .filter_map(|path| {
-                    let absolute = self.root.join(path);
+                    let absolute = join_relative(&self.root, path);
                     let (text, id) = if self
                         .stamps
                         .get(&absolute)

@@ -966,7 +966,7 @@ fn directory(root: &Path, home: &Path, workspace: &str) -> Result<PathBuf> {
         );
     }
     #[cfg(windows)]
-    windows::create_private_dir(&dir)?;
+    crate::windows_fs::create_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -1023,7 +1023,7 @@ fn execute_inner(
     }
     let dir = directory(&root, home, &workspace)?;
     #[cfg(windows)]
-    let _directory = windows::check_private_dir(&dir)?;
+    let _directory = crate::windows_fs::check_private_dir(&dir)?;
     let lock = lock_file(&dir)?;
     lock.try_lock().context("工作区已有事务执行中")?;
     let _lock_guard = LockGuard(lock);

@@ -1032,7 +1032,9 @@ impl App {
 
         // === Option-Based Approval Modal Keyboard Controls ===
         if let Some(approval) = self.approval.as_mut() {
-            if ctrl || alt || key.kind != KeyEventKind::Press {
+            let scroll_repeat = key.kind == KeyEventKind::Repeat
+                && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+            if ctrl || alt || (key.kind != KeyEventKind::Press && !scroll_repeat) {
                 return Action::None;
             }
             match key.code {

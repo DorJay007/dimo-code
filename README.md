@@ -430,7 +430,7 @@ Both the interactive TUI (`Shift+Tab` / `/approval`) and headless execution (`di
 | **Tier 3** | `auto` | `◆ Auto Approve` (`替我批准`) | Auto-approves routine workspace tools, edits, and standard shell commands (tests/builds); high-risk shell commands still require confirmation |
 | **Tier 4** | `full` | `▲ Full Access` (`完全访问`) | Auto-approves all operations without interruption (recommended only for isolated environments or controlled pipelines) |
 
-On Windows, interactive project access is opt-in. Use `/项目 开启` in a trusted workspace or start with `--allow-project-context`. For just one file, use `/读取 README.md` or `/编辑 README.md`. Windows shell commands run through `cmd.exe` with your account's permissions, not in a workspace sandbox.
+On Windows, interactive project access is opt-in. Use `/项目 开启` in a trusted workspace or start with `--allow-project-context`. For just one file, use `/读取 README.md` or `/编辑 README.md`. Windows shell commands run through `cmd.exe` with your account's permissions, not in a workspace sandbox. In Windows `auto` mode, only a small set of simple read-only shell built-ins qualify for automatic approval.
 
 ### Multi-File Transactions & Undo
 

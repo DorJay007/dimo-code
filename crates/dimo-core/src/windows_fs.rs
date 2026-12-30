@@ -1,6 +1,6 @@
 //! Windows workspace paths. Pin directories while resolving a relative name;
 //! inspect the opened handles, not a separate metadata lookup before opening.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
@@ -8,10 +8,101 @@ use std::{
     path::{Path, PathBuf},
 };
 use winapi_util::file::information;
+use windows_permissions::{
+    SecurityDescriptor,
+    constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation as Security},
+    wrappers::{
+        ConvertSecurityDescriptorToStringSecurityDescriptor as to_sddl,
+        ConvertStringSecurityDescriptorToSecurityDescriptor as from_sddl, GetSecurityInfo,
+        SetSecurityInfo,
+    },
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC,
 };
+use winsafe::{HACCESSTOKEN, TokenInfo, co};
+
+fn dacl(descriptor: &SecurityDescriptor) -> Result<String> {
+    let acl = to_sddl(descriptor, Security::Dacl)?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("文件访问控制列表无效"))?;
+    ensure!(
+        acl.starts_with("D:") && acl.contains('('),
+        "文件缺少访问控制列表"
+    );
+    // Windows sets SE_DACL_AUTO_INHERITED when applying an ACL. It records
+    // inheritance processing, not a grant. Keep protection and every ACE intact.
+    if let Some(entries) = acl.strip_prefix("D:AI(") {
+        return Ok(format!("D:({entries}"));
+    }
+    if let Some(entries) = acl.strip_prefix("D:PAI(") {
+        return Ok(format!("D:P({entries}"));
+    }
+    Ok(acl)
+}
+
+pub(crate) fn file_dacl(file: &File) -> Result<String> {
+    let sd = GetSecurityInfo(file, SE_FILE_OBJECT, Security::Dacl)?;
+    dacl(&sd)
+}
+
+pub(crate) fn set_dacl(file: &mut File, acl: &str) -> Result<()> {
+    ensure!(
+        acl.starts_with("D:")
+            && acl.contains('(')
+            && !acl.contains(['\0', '\n'])
+            && !acl.contains("NO_ACCESS_CONTROL"),
+        "文件访问控制列表无效"
+    );
+    let descriptor = from_sddl(acl)?;
+    let mut flags = Security::Dacl;
+    if acl.starts_with("D:P") {
+        flags |= Security::ProtectedDacl;
+    }
+    let entries = descriptor.dacl().context("文件缺少访问控制列表")?;
+    SetSecurityInfo(file, SE_FILE_OBJECT, flags, None, None, Some(entries), None)?;
+    Ok(())
+}
+
+pub(crate) fn private_acl() -> Result<String> {
+    let token = HACCESSTOKEN::GetCurrentProcessToken();
+    let TokenInfo::User(user) = token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User)?
+    else {
+        bail!("无法获取当前 Windows 用户");
+    };
+    let sid = winsafe::ConvertSidToStringSid(user.User.Sid().context("缺少当前用户 SID")?)?;
+    let sd = from_sddl(&format!("D:P(A;OICI;FA;;;{sid})"))?;
+    dacl(&sd)
+}
+
+pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    // Set a protected, inheritable user-only ACL before writing any journal or index data.
+    let mut dir = File::options()
+        .access_mode(FILE_GENERIC_READ | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    ensure!(
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "私有目录不能是链接或重解析点"
+    );
+    set_dacl(&mut dir, &private_acl()?)
+}
+
+pub(crate) fn check_private_dir(path: &Path) -> Result<File> {
+    let dir = open_dir(path)?;
+    let actual = file_dacl(&dir)?;
+    let expected = private_acl()?;
+    ensure!(actual == expected, "目录必须是私有目录");
+    Ok(dir)
+}
 
 pub(crate) struct Parent {
     path: PathBuf,

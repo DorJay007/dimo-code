@@ -430,7 +430,7 @@ dimo-code exec --continue \
 | **3 档** | `auto` | `◆ 替我批准` | 自动批准常规工作区工具、编辑与常规 Shell 命令（如测试/构建），高危 Shell 操作仍拦截提示 |
 | **4 档** | `full` | `▲ 完全访问` | 自动批准全部操作不弹窗打断（仅建议在隔离环境或受控流水线开启） |
 
-Windows 交互终端默认不授予项目访问权。在可信项目内输入 `/项目 开启` 或使用 `--allow-project-context` 启动。只需处理单个文件时使用 `/读取 README.md` 或 `/编辑 README.md`。Windows Shell 使用 `cmd.exe`，获准执行的命令具有当前用户权限，并非工作区沙箱。
+Windows 交互终端默认不授予项目访问权。在可信项目内输入 `/项目 开启` 或使用 `--allow-project-context` 启动。只需处理单个文件时使用 `/读取 README.md` 或 `/编辑 README.md`。Windows Shell 使用 `cmd.exe`，获准执行的命令具有当前用户权限，并非工作区沙箱。 Windows 的 `auto` 模式仅对少数简单的只读 Shell 内建命令自动批准。
 
 ### 跨文件事务与可撤销落盘
 
